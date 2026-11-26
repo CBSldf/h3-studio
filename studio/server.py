@@ -3949,6 +3949,20 @@ def firewall_ok(port: int) -> str:
         return "unknown"
 
 
+def port_serving(port: int) -> bool:
+    """端口上有没有东西已经在应答。
+
+    Windows 下 SO_REUSEADDR 允许重复绑定同一端口，两个实例会互相抢请求、
+    现象是「打开是同一份数据但明明点的是另一份副本」。这里主动探一次。
+    """
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.settimeout(0.35)
+            return s.connect_ex(("127.0.0.1", port)) == 0
+    except Exception:
+        return False
+
+
 def main(argv: list[str]) -> int:
     global PORT
     for i, a in enumerate(argv):
@@ -3957,6 +3971,14 @@ def main(argv: list[str]) -> int:
         if a == "--help":
             print(__doc__)
             return 0
+
+    if port_serving(PORT):
+        print("─" * 58)
+        print(f"  端口 {PORT} 上已经有一个工坊在应答了（可能是另一份副本）。")
+        print(f"  直接用浏览器打开 http://127.0.0.1:{PORT}")
+        print(f"  想再起一个： python studio/server.py --port 8400")
+        print("─" * 58)
+        return 2
 
     migrate_users_data()
     ensure_api_keys()
