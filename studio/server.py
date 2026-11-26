@@ -42,8 +42,22 @@ from pathlib import Path
 
 from collections import deque
 
-import numpy as np  # 角色抠白底用
-from PIL import Image, ImageFilter, ImageDraw  # 多视图裁正面 + 场景合成用
+if sys.version_info < (3, 10):  # 语法和标准库都按 3.10+ 写的
+    raise SystemExit(
+        f"需要 Python 3.10 或更高版本，当前是 "
+        f"{sys.version_info[0]}.{sys.version_info[1]}（{sys.executable}）\n"
+        f"双击 studio/start.cmd 或跑 python studio/launch.py 会自动挑解释器。"
+    )
+
+try:
+    import numpy as np  # 角色抠白底用
+    from PIL import Image, ImageFilter, ImageDraw  # 多视图裁正面 + 场景合成用
+except ModuleNotFoundError as _e:  # 依赖缺失时给一句人话，别甩一大段 traceback
+    raise SystemExit(
+        f"缺少依赖：{_e.name}（解释器 {sys.executable}）\n"
+        f"装一下：\"{sys.executable}\" -m pip install numpy pillow imageio-ffmpeg\n"
+        f"或者直接双击 studio/start.cmd，启动器会自己找一个装好依赖的解释器。"
+    )
 
 HERE = Path(__file__).resolve().parent
 SKILL = HERE.parent

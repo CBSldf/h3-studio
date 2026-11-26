@@ -21,10 +21,12 @@ author: CBSldf
 ## A · 起服务
 
 ```bash
-pip install pillow numpy imageio-ffmpeg
-cp config.example.json config.json        # 改 comfy_root / python / models_root
+pip install pillow numpy imageio-ffmpeg   # 缺依赖时 launch.py 也会自动补
 python studio/launch.py                   # 默认 8300，自动开浏览器
+# config.json 缺了会自动生成；起来后核对 comfy_root / python / models_root
 ```
+
+Windows 直接双击 `studio/start.cmd`，macOS / Linux 用 `studio/start.sh`。
 
 - 默认账号 `admin` / `h3studio`，**首次登录立刻改密码**（顶栏头像 → 账号）。
 - 手机同 Wi-Fi 直连 `http://<本机内网IP>:8300`；手机与电脑互相看不见时用 `python studio/tunnel.py`。

@@ -39,13 +39,17 @@ H3 Studio 的做法很土但有效：
 
 ## 快速开始
 
+最省事：Windows 双击 `studio/start.cmd`，macOS / Linux 跑 `studio/start.sh`。
+启动器会自己挑一个合规的 Python（3.10+ 且装了依赖，优先 ComfyUI 那套 venv），
+缺依赖自动装，第一次还会按本机环境生成 `config.json`。
+
+想手动来：
+
 ```bash
 git clone https://gitee.com/CBSldf/h3-studio.git && cd h3-studio
 pip install pillow numpy imageio-ffmpeg
 
-cp config.example.json config.json
-# 改四行：comfy_root / python / models_root / output_dir
-python studio/launch.py
+python studio/launch.py        # config.json 缺了会自动生成，起来后再核对 comfy_root / python
 ```
 
 浏览器会自动打开 <http://127.0.0.1:8300>。
@@ -60,11 +64,12 @@ python studio/launch.py
 h3-studio/
 ├── SKILL.md                  Agent 调用入口（装了就是技能，clone 下来就是项目）
 ├── API.md                    外置 API 规格（真源）
-├── config.example.json       ComfyUI 路径样例，复制成 config.json
+├── config.example.json       ComfyUI 路径样例（第一次启动会自动生成 config.json）
 ├── studio/
 │   ├── server.py             HTTP 服务 + 队列 + 账号 + 外置 API（全部逻辑）
-│   ├── launch.py             启动器（自动挑 python、开浏览器）
+│   ├── launch.py             启动器（挑 python、补依赖、开浏览器）
 │   ├── start.cmd             Windows 双击启动
+│   ├── start.sh              macOS / Linux 启动
 │   ├── tunnel.py             反向隧道，给手机跨网访问
 │   ├── data/                 账号、队列、隧道状态（运行时生成，不进版本库）
 │   └── web/                  前端：index.html / app.js / style.css / apidoc.html

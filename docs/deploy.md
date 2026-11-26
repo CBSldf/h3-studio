@@ -2,14 +2,20 @@
 
 ## 1. 起服务
 
+最省事的一条：Windows 双击 `studio/start.cmd`，macOS / Linux 跑 `studio/start.sh`。
+它会自己挑一个「版本 ≥ 3.10 且装了 numpy / pillow」的解释器（优先 ComfyUI 那套 venv），
+缺依赖就自动装一次，然后起服务并打开浏览器。
+
+手动起也行：
+
 ```bash
 pip install pillow numpy imageio-ffmpeg
-cp config.example.json config.json
-python studio/launch.py            # 默认 8300，自动开浏览器
-python studio/server.py --port 8400 # 只起服务，不自动开浏览器
+python studio/launch.py             # 默认 8300，自动开浏览器；--no-open 不开
+python studio/server.py --port 8400 # 只起服务，要求当前解释器已装好依赖
 ```
 
-Windows 双击 `studio/start.cmd` 等价于 `launch.py`。
+`config.json` 第一次运行时会由 `config.example.json` 自动生成，并尽量把本机
+ComfyUI 安装目录、venv 解释器、输出目录填好，生成后自己再核对一眼即可。
 
 ## 2. 配置项
 
@@ -76,6 +82,8 @@ tar -czf h3studio-$(date +%F).tar.gz studio/data <素材目录>/projects <素材
 
 | 日志/现象 | 处理 |
 | --- | --- |
+| 双击 `start.cmd` 窗口一闪就没 / 报 `ModuleNotFoundError: numpy` | PATH 上的 `python` 是老版本或没装依赖。新版 `launch.py` 会自动换一个解释器；仍失败就按窗口里那段提示，把 `config.json` 的 `python` 指向一个 3.10+ 且装了 `numpy pillow` 的 exe |
+| `需要 Python 3.10 或更高版本` | 装新版 Python，或用 `studio/launch.py` 启动（它会挑） |
 | `ModuleNotFoundError: comfy` | 目录结构被改了，`scripts/comfy.py` 必须在 `studio/` 的上一级 |
 | `ffmpeg 失败` | `STUDIO_FFMPEG` 指向可用 ffmpeg，或 `pip install -U imageio-ffmpeg` |
 | 端口被占 | `netstat -ano | findstr 8300`，杀掉旧进程或 `--port` 换端口 |
