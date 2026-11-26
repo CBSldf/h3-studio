@@ -1,0 +1,100 @@
+# H3 视界工坊 · 外置 API 规格（v1）
+
+> 网页版同一份文档：`http://<host>:8300/apidoc`
+> 这份文件给脚本和 AI 读：按它调一次 `POST /api/ext/build` 就能从「素材 + 提示词」拿到成片，
+> 不需要读 `server.py`。
+
+## 认证
+
+每个账号一把 Key，请求头 `X-API-Key: h3k_...`（或 `?key=` 调试用）。
+Admin 的 Key 落盘在 `studio/data/apikey.txt`；普通用户在网页右上角头像里复制，管理员可在「管理」面板查看/更换。
+
+Key 携带身份：配额、工程归属、私有资产都按 Key 对应的账号算。
+
+```bash
+KEY=$(cat studio/data/apikey.txt)
+BASE=http://127.0.0.1:8300
+curl -s -H "X-API-Key: $KEY" $BASE/api/ext/ping
+```
+
+## 端点
+
+| 方法 | 路径 | 作用 |
+|---|---|---|
+| GET | `/api/ext/ping` | 账号、额度、ComfyUI 是否在线、我的队列 |
+| GET | `/api/ext/queue` | 全局队列 + 每条位次/等待 |
+| GET | `/api/ext/projects` | 我的画布 |
+| GET | `/api/ext/project/{pid}` | 画布详情（角色、分镜、成片地址、final） |
+| GET | `/api/ext/job/{jid}` | 单任务状态 + `pos/ahead/eta_sec` |
+| GET | `/api/ext/wait?ids=a,b&timeout=900` | 阻塞等一批任务（≤3600s） |
+| POST | `/api/ext/project` | 建空画布 `{name,aspect,style,logline}` |
+| POST | `/api/ext/asset?pid=&name=` | 裸二进制上传，回 `rel` |
+| POST | `/api/ext/character` | `{pid,name,anchor,images[],state_name}` |
+| POST | `/api/ext/shot` | `{pid, shots:[…]}` 或单镜 |
+| POST | `/api/ext/generate` | `{pid, shots:"all"|[sid], quality, lora, …}` |
+| POST | `/api/ext/final` | `{pid}` 同步拼接 final.mp4 |
+| POST | `/api/ext/build` | **一条 recipe 全流程**（建→素材→角色→分镜→排队→等→拼） |
+| POST | `/api/ext/delete` | `{pid}` |
+
+产物读取：`/media/{pid}/{rel}`（工程）、`/asset/{rel}`（公共库）、`/uasset/{rel}`（私有库），都认 `X-API-Key`，支持 Range。
+
+## build recipe
+
+```jsonc
+{
+  "name": "云海·回头",
+  "aspect": "9:16",              // 9:16 | 16:9 | 1:1 | 4:3
+  "style": "次世代写实 CG，电影级柔光，低饱和清冷黄昏",
+  "assets": {"front.png": "<base64 或 data:image/png;base64,...>"},
+  "characters": [{"name": "主角", "anchor": "80 字以上的可见特征", "images": ["front.png"], "state_name": "正面"}],
+  "shots": [{
+    "title": "S01 云海睁眼",
+    "scene": "云海翻涌，光柱斜射。",          // 引用角色用 @角色：主角|
+    "timeline": "0-2s 抬头；2-5s 缓慢推近",
+    "audio": "风声、衣料摩擦",
+    "duration": 5,
+    "characters": ["主角"],                       // 自动补 @角色：主角|
+    "first_frame": "front.png",                 // 素材别名或 uploads/xxx.png
+    "seed": 12345
+  }],
+  "quality": "native",           // native | 1080 | 1440
+  "lora": "none",                // none = 用工作流自带设置（最稳）
+  "use_omni_ref": true,
+  "wait": true,                  // false = 只排队
+  "concat": true,
+  "timeout": 3600,
+  "pid": "p3f9a1c07"             // 可选：追加到已有画布
+}
+```
+
+返回：`{ok, project{id, shots[{video, dur}], final{url, dur}}, jobs[{status, pos, ahead, eta_sec}], failed, elapsed}`。
+
+## 排队语义
+
+单卡串行。任务记录带 `pos`（0=正在跑，1=下一个）、`ahead`（前面还有几个）、`eta_sec`（还要等多久开始）。
+`GET /api/ext/queue` 顶层还有 `depth`、`wait_sec`（现在提交要等多久）。
+
+## 生成参数
+
+| 参数 | 取值 | 说明 |
+|---|---|---|
+| `quality` | native / 1080 / 1440 | 后两者是 ffmpeg 重采样，不是细节再生 |
+| `lora` | none / 文件名 | 可用列表：`GET /api/options` |
+| `lora_strength` | 0–2 | 默认 1 |
+| `steps` | 4–30 | 默认 8 |
+| `duration` | 2–15 | 秒，24fps 对齐 |
+| `seed` | int | 复现用 |
+| `use_omni_ref` | bool | true=多图原生全能参考，false=首帧 I2V |
+
+## 铁律
+
+1. **不写负向词**：H3 没有负向通道，「不要文字」会被当正向许愿。
+2. **正脸靠图**：身份由参考图锁定，三视图只送正脸那张。
+3. **一条镜头一个动作**，5 秒塞三个动作必糊。
+4. **跨镜连续用末帧接力**：上一镜末帧 → 下一镜 `first_frame`。
+5. **不要指望模型写字**：招牌/字幕后期加。
+
+## 错误码
+
+`401` Key 无效 · `403` 停用/越权/额度用完 · `404` 对象不存在 · `413` 素材 >300MB · `500` 渲染失败（看 `error`）。
+失败响应统一 `{"ok":false,"error":"原因"}`。

@@ -1,0 +1,254 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0b0c0e">
+<title>H3 视界工坊</title>
+<link rel="stylesheet" href="style.css?v=20261126i">
+</head>
+<body>
+
+<!-- ─────────────────────────  启动页  ───────────────────────── -->
+<section id="boot" class="boot">
+  <header class="u-top">
+    <div class="u-brand"><i></i><b>H3 视界工坊</b><em>local</em></div>
+    <nav class="u-nav">
+      <button class="u-tab on">首页</button>
+      <button class="u-tab" id="navProjects">项目</button>
+    </nav>
+    <div class="u-right">
+      <div class="pills" id="bootPills"></div>
+      <button class="u-ico" id="bootLibIcon" title="资产库">▤</button>
+      <a class="u-ico" id="bootDoc" href="/apidoc" target="_blank" title="API 文档（给脚本和 AI 用）">⌗</a>
+      <button class="u-ico admin-ico" id="bootAdmin" title="用户与审核管理" hidden>⚙</button>
+      <span class="avatar" id="bootAcct" title="账号设置">H3</span>
+    </div>
+  </header>
+
+  <div class="u-banner" id="uBanner">
+    <span class="ub-tag">本地</span>
+    <span class="ub-txt">把角色定妆图、场景图丢进 <b>资产库</b>，分镜里就能直接引用</span>
+    <button class="ub-btn" id="bannerOpen">去看看</button>
+    <button class="ub-x" id="bannerClose" title="关闭">×</button>
+  </div>
+
+  <div class="u-hero">
+    <h1>豆包 + 本地 MiniMax H3，零成本造梦</h1>
+    <p>剧本 → 角色 → 分镜 → 产线 → 修片 → 成片，全在本机显存里跑完</p>
+  </div>
+
+  <div class="u-quick">
+    <button class="q-card q-new" id="newCanvas">
+      <span class="q-ico">＋</span><b>新建画布</b><em>一句话开局</em>
+    </button>
+  </div>
+
+  <div class="recent-head" id="projectSec">
+    <h2>我的项目</h2>
+    <span class="muted" id="recentHint"></span>
+    <button class="btn sm ghost" id="bootLib" style="margin-left:auto">资产库</button>
+  </div>
+  <div class="proj-list" id="projList"></div>
+
+  <footer class="boot-foot">
+    <span id="lanFoot">—</span>
+    <span class="muted">用户协议 · 隐私政策 · 本地部署 · 手机同 Wi‑Fi 可扫码</span>
+  </footer>
+</section>
+
+<!-- ─────────────────────────  画布工作台  ───────────────────────── -->
+<section id="work" class="work hidden">
+  <header class="canvas-top">
+    <button class="ghost" id="backBtn" title="返回画布列表">‹</button>
+    <div class="proj-chip"><i class="proj-dot"></i><input class="proj-name" id="projName" spellcheck="false"></div>
+    <button class="top-search" id="topSearch" title="搜索画布与素材"><span>搜索画布</span><kbd>⌘K</kbd></button>
+    <div class="savehint" id="saveHint"></div>
+    <div class="canvas-top-right">
+      <div class="pills" id="workPills"></div>
+      <span class="aspect-chip" id="aspectChip">9:16</span>
+      <a class="ghost-txt" id="workDoc" href="/apidoc" target="_blank" title="API 文档（给脚本和 AI 用）">API</a>
+      <button class="ghost-txt" id="outputsBtn" title="查看成片">Outputs</button>
+      <button class="ghost-txt admin-ico" id="workAdmin" title="用户与审核管理" hidden>管理</button>
+      <span class="avatar" id="workAcct" title="账号设置">H3</span>
+    </div>
+  </header>
+
+  <div class="canvas" id="canvas">
+    <div id="world">
+      <svg id="wires" width="3200" height="2200" aria-hidden="true"></svg>
+      <div id="nodes"></div>
+    </div>
+
+    <div class="canvas-center" id="canvasCenter">
+      <div class="center-hint"><i></i>右键新建节点，或点左上「＋」直接写第一镜</div>
+    </div>
+
+    <nav class="rail">
+      <button class="rail-add" id="railAdd" title="添加节点">+</button>
+      <button class="rail-btn" id="railLib" title="素材库">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="3" y="4.5" width="18" height="15" rx="3"/><circle cx="8.5" cy="10" r="1.6"/><path d="M20.5 16.5l-4.8-4.8-6.2 6.2"/></svg>
+      </button>
+      <button class="rail-btn" id="railTimeline" title="成片">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="2.5" y="5.5" width="19" height="13" rx="2.6"/><path d="M7 5.5v13M17 5.5v13M2.5 12h19"/></svg>
+      </button>
+      <button class="rail-btn" id="railClip" title="剪辑">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="6.2" cy="6.4" r="2.6"/><circle cx="6.2" cy="17.6" r="2.6"/><path d="M8.4 7.9L20 17.6M8.4 16.1L20 6.4"/></svg>
+      </button>
+    </nav>
+
+    <div class="toolbar" id="toolbar">
+      <button class="tb" data-tool="zoomout" title="缩小">−</button>
+      <span class="tb-pct" id="zoomPct" title="点击重置为 100%">100%</span>
+      <button class="tb" data-tool="zoomin" title="放大">+</button>
+      <button class="tb" data-tool="fit" title="适应屏幕（含自动布局）">⛶</button>
+      <span class="tb-sep"></span>
+      <button class="tb" data-tool="undo" title="撤销节点拖动 ⌘Z">↶</button>
+      <button class="tb" data-tool="redo" title="重做 ⌘Y">↷</button>
+    </div>
+
+    <div class="ctx-menu" id="ctxMenu" hidden>
+      <button data-act="ctxshot">＋ 新建镜头</button>
+      <button data-act="ctxopen">打开剧本节点</button>
+      <button data-act="ctxlib">打开资产库</button>
+      <button data-act="ctxlayout">自动布局</button>
+    </div>
+  </div>
+
+  <aside class="drawer" id="drawer" hidden>
+    <header class="drawer-head">
+      <b id="drawerTitle">剧本</b><span id="drawerSub"></span>
+      <button id="drawerClose" title="收起">✕</button>
+    </header>
+    <div class="drawer-body" id="drawerBody">
+      <main class="stage" id="stage"></main>
+      <aside class="inspector" id="inspector"></aside>
+    </div>
+  </aside>
+</section>
+
+<!-- ─────────────────────────  公共资产库  ───────────────────────── -->
+<aside class="lib-drawer" id="libDrawer" hidden>
+  <header class="lib-head">
+    <b id="libTitle">我的资产库</b>
+    <div class="lib-scope" id="libScope">
+      <button data-act="libscope" data-scope="mine" class="on">我的</button>
+      <button data-act="libscope" data-scope="public">公共</button>
+    </div>
+    <span class="lib-root" id="libRoot"></span>
+    <button id="libClose" title="关闭">✕</button>
+  </header>
+  <div class="lib-tools">
+    <input class="input" id="libSearch" placeholder="搜索文件名…" spellcheck="false">
+    <select id="libType">
+      <option value="">全部类型</option>
+      <option value="video">视频</option>
+      <option value="image">图片</option>
+      <option value="audio">音频</option>
+    </select>
+  </div>
+  <div class="lib-actions">
+    <button class="btn sm primary" data-act="libupload">上传</button>
+    <button class="btn sm ghost" data-act="libmkdir">新建分类</button>
+    <button class="btn sm ghost" data-act="libingest">本项目入库</button>
+    <button class="btn sm ghost" data-act="librefresh">刷新</button>
+  </div>
+  <div class="lib-cats" id="libCats"></div>
+  <div class="lib-grid" id="libGrid"></div>
+</aside>
+
+<div class="asset-modal" id="assetModal" hidden>
+  <div class="asset-card">
+    <button class="asset-x" id="assetClose" title="关闭">✕</button>
+    <div class="asset-view" id="assetView"></div>
+    <div class="asset-meta" id="assetMeta"></div>
+    <div class="asset-acts" id="assetActs"></div>
+  </div>
+</div>
+
+<div id="phoneSheet" class="sheet" hidden>
+  <div class="sheet-card">
+    <button class="sheet-x" id="sheetClose" aria-label="关闭">✕</button>
+    <h3>手机打开工坊</h3>
+    <p class="sheet-sub">手机扫这张码，或用下面的地址直接打开</p>
+    <div class="qrbox"><img id="qrImg" alt="局域网二维码" src=""></div>
+    <div class="qraddr" id="qrAddr"></div>
+    <div class="qrlist" id="qrList"></div>
+    <div class="sheet-tip" id="sheetTip">
+      扫不开？多半是<b>校园网开了设备隔离</b>（同一 Wi‑Fi 下设备互访被禁），
+      让手机开热点、电脑连热点，地址会变，这里会跟着更新。
+    </div>
+  </div>
+</div>
+
+<div id="toast" class="toast"></div>
+
+<div id="loginGate" class="login-gate" hidden>
+  <form id="loginForm" class="login-card">
+    <div class="login-logo">H3</div>
+    <h2>视界工坊</h2>
+    <div class="auth-tabs" id="authTabs">
+      <button type="button" data-authtab="login" class="on">登录</button>
+      <button type="button" data-authtab="reg">注册</button>
+    </div>
+    <div class="auth-pane" data-pane="login">
+      <p class="login-sub">请登录后继续创作</p>
+      <input id="loginUser" class="input" placeholder="账号" autocomplete="username">
+      <input id="loginPass" class="input" type="password" placeholder="密码" autocomplete="current-password">
+      <button class="btn primary login-btn" type="submit">登录</button>
+    </div>
+    <div class="auth-pane" data-pane="reg" hidden>
+      <p class="login-sub">注册后需要管理员审核通过</p>
+      <input id="regUser" class="input" placeholder="账号（2–20 位，字母/数字/中文）" autocomplete="username">
+      <input id="regPass" class="input" type="password" placeholder="密码（至少 6 位）" autocomplete="new-password">
+      <input id="regPass2" class="input" type="password" placeholder="再输一次密码" autocomplete="new-password">
+      <input id="regNote" class="input" placeholder="用途备注，如「22 动画 张三」（选填）">
+      <button class="btn primary login-btn" type="submit">提交注册申请</button>
+      <p class="login-tip">管理员通过后，用同一账号密码登录即可</p>
+    </div>
+    <div class="login-err" id="loginErr"></div>
+  </form>
+</div>
+
+<div id="adminModal" class="admin-modal" hidden>
+  <div class="admin-card">
+    <header class="admin-head">
+      <b>管理</b>
+      <div class="admin-tabs" id="adminTabs">
+        <button data-act="admtab" data-admtab="users" class="on">用户</button>
+        <button data-act="admtab" data-admtab="queue">待审资产 <em id="admQN">0</em></button>
+      </div>
+      <button id="adminClose" title="关闭">✕</button>
+    </header>
+    <div class="admin-body" id="adminBody"></div>
+  </div>
+</div>
+
+<div id="acctModal" class="acct-modal" hidden>
+  <div class="acct-card">
+    <h3>账号设置</h3>
+    <p class="acct-sub">当前账号：<b id="acctUser">admin</b></p>
+    <label class="acct-row">原密码<input id="acctOld" class="input" type="password" autocomplete="current-password"></label>
+    <label class="acct-row">新密码<input id="acctNew" class="input" type="password" placeholder="至少 6 位" autocomplete="new-password"></label>
+    <label class="acct-row">确认新密码<input id="acctNew2" class="input" type="password" autocomplete="new-password"></label>
+    <div class="acct-key">
+      <div class="acct-key-top"><span>外置 API Key</span>
+        <a href="/apidoc" target="_blank" class="acct-doc">接口文档</a></div>
+      <div class="acct-key-row">
+        <code id="acctKey">—</code>
+        <button class="btn sm ghost" id="acctKeyCopy">复制</button>
+      </div>
+      <p class="acct-tip">交给脚本或 AI 时，请求头带 <code>X-API-Key: 上面这串</code> 就能建画布、传素材、排队出片，不用登录网页。</p>
+    </div>
+    <div class="acct-acts">
+      <button class="btn primary" id="acctSave">保存新密码</button>
+      <button class="btn ghost" id="acctClose">取消</button>
+      <button class="btn danger" id="acctLogout">退出登录</button>
+    </div>
+    <div class="acct-msg" id="acctMsg"></div>
+  </div>
+</div>
+
+<script src="app.js?v=20261126i"></script>
+</body>
+</html>

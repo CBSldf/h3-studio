@@ -1,0 +1,361 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>H3 视界工坊 · 外置 API 文档</title>
+<style>
+  :root{
+    --bg:#0b0d10; --panel:#12151a; --panel2:#171b21; --line:#232a33; --line2:#2e3742;
+    --txt:#e6ebf2; --muted:#98a4b3; --dim:#6b7683; --acc:#7db2ff; --ok:#7fd8a0;
+    --warn:#f2c98a; --danger:#f0a5a5; --code:#0d1013;
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0;background:var(--bg);color:var(--txt);
+    font:14px/1.75 -apple-system,"Segoe UI","Microsoft YaHei",system-ui,sans-serif}
+  a{color:var(--acc);text-decoration:none}
+  a:hover{text-decoration:underline}
+  header{position:sticky;top:0;z-index:9;display:flex;align-items:center;gap:12px;
+    padding:14px 24px;background:rgba(11,13,16,.9);backdrop-filter:blur(8px);
+    border-bottom:1px solid var(--line)}
+  header .logo{width:30px;height:30px;border-radius:9px;display:grid;place-items:center;
+    background:linear-gradient(140deg,#2a3a52,#1a2230);border:1px solid var(--line2);
+    font:700 12px ui-monospace,monospace;color:#bcd3f2}
+  header h1{margin:0;font-size:15px;font-weight:600}
+  header .ver{font:11px ui-monospace,monospace;color:var(--dim);border:1px solid var(--line);
+    border-radius:6px;padding:1px 6px}
+  header .back{margin-left:auto;font-size:12.5px;color:var(--muted)}
+  .wrap{display:grid;grid-template-columns:200px minmax(0,1fr);gap:32px;
+    max-width:1180px;margin:0 auto;padding:28px 24px 80px}
+  article{min-width:0}
+  article p code,article li code{word-break:break-word}
+  pre{max-width:100%}
+  nav{position:sticky;top:78px;align-self:start;font-size:12.5px}
+  nav b{display:block;color:var(--dim);font-size:11px;letter-spacing:.06em;
+    text-transform:uppercase;margin:14px 0 6px}
+  nav b:first-child{margin-top:0}
+  nav a{display:block;color:var(--muted);padding:3px 0}
+  nav a:hover{color:var(--txt);text-decoration:none}
+  h2{font-size:19px;margin:38px 0 12px;padding-bottom:8px;border-bottom:1px solid var(--line)}
+  h2:first-of-type{margin-top:0}
+  h3{font-size:14.5px;margin:24px 0 8px;color:#cdd8e6}
+  p{color:#c3ccd8;margin:8px 0}
+  ul,ol{color:#c3ccd8;padding-left:20px;margin:8px 0}
+  li{margin:3px 0}
+  code{font:12px ui-monospace,Menlo,Consolas,monospace;background:var(--panel2);
+    border:1px solid var(--line);border-radius:5px;padding:1px 5px;color:#cfd9e6}
+  pre{position:relative;background:var(--code);border:1px solid var(--line);border-radius:11px;
+    padding:14px 15px;overflow:auto;margin:10px 0}
+  pre code{background:none;border:0;padding:0;font-size:12px;line-height:1.7;color:#cfd9e6}
+  .copy{position:absolute;top:8px;right:8px;font-size:11px;color:var(--muted);
+    background:var(--panel2);border:1px solid var(--line2);border-radius:6px;padding:2px 8px;cursor:pointer}
+  .copy:hover{color:var(--txt)}
+  table{width:100%;border-collapse:collapse;margin:10px 0;font-size:12.5px}
+  th,td{text-align:left;padding:7px 9px;border-bottom:1px solid var(--line);vertical-align:top}
+  th{color:var(--dim);font-weight:600;font-size:11.5px;text-transform:uppercase;letter-spacing:.04em}
+  td code{font-size:11.5px}
+  .tag{display:inline-block;font:10.5px ui-monospace,monospace;border-radius:5px;padding:0 6px;
+    border:1px solid var(--line2);color:var(--muted);margin-right:5px}
+  .tag.get{color:#9fd0a8;border-color:#2b4b3a}
+  .tag.post{color:#f2c98a;border-color:#4d3d22}
+  .note{border-left:2px solid var(--acc);background:rgba(125,178,255,.06);
+    border-radius:0 9px 9px 0;padding:10px 13px;margin:12px 0;font-size:12.5px;color:#c9d6e6}
+  .note.warn{border-color:var(--warn);background:rgba(242,201,138,.06)}
+  .note.bad{border-color:var(--danger);background:rgba(240,165,165,.06)}
+  .grid2{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+  @media (max-width:900px){
+    .wrap{grid-template-columns:minmax(0,1fr);gap:0;padding:18px 14px 70px}
+    nav{position:static;display:none}
+    .grid2{grid-template-columns:1fr}
+    pre{padding:11px 11px}
+    pre code{font-size:11px}
+    table{display:block;overflow-x:auto;white-space:nowrap}
+    th,td{white-space:normal;min-width:90px}
+  }
+</style>
+</head>
+<body>
+<header>
+  <div class="logo">H3</div>
+  <h1>外置 API 文档</h1>
+  <span class="ver">v1</span>
+  <a class="back" href="/">← 回工作台</a>
+</header>
+
+<div class="wrap">
+<nav>
+  <b>上手</b>
+  <a href="#auth">认证</a>
+  <a href="#quick">30 秒跑一条</a>
+  <b>接口</b>
+  <a href="#ep">端点总表</a>
+  <a href="#build">POST /ext/build</a>
+  <a href="#step">分步：素材→分镜→排队</a>
+  <a href="#queue">排队与进度</a>
+  <a href="#params">生成参数</a>
+  <b>规范</b>
+  <a href="#script">分镜字段</a>
+  <a href="#prompt">提示词铁律</a>
+  <a href="#errors">错误码</a>
+</nav>
+
+<article>
+  <h2 id="auth">认证：一把 Key 走全部</h2>
+  <p>每个账号都有一把 API Key。网页右上角点头像 →「外置 API Key」复制，或者在本机读
+    <code>studio/data/apikey.txt</code>（admin 的钥匙）。请求时二选一：</p>
+  <pre><code>X-API-Key: h3k_xxxxxxxxxxxxxxxxxxxxxxxx
+# 或者（浏览器里调试方便，但会进历史记录）
+?key=h3k_xxxxxxxxxxxxxxxxxxxxxxxx</code><button class="copy">复制</button></pre>
+  <div class="note">Key 等于账号身份：配额、工程归属、私有资产都跟着它走，别外传。
+    管理员在「管理」面板里可以给任何账号重置 Key，旧 Key 立刻失效。</div>
+  <p>先确认服务活着、Key 有配额：</p>
+  <pre><code>curl -s -H "X-API-Key: $KEY" http://127.0.0.1:8300/api/ext/ping</code><button class="copy">复制</button></pre>
+  <pre><code>{"ok":true,"server":"H3Studio","api_version":1,"user":"admin","role":"admin",
+ "quota":-1,"left":-1,"comfy_alive":true,
+ "queue":{"ahead":0,"pos":0,"eta_sec":0,"mine":null,"depth":0,"wait_sec":0},
+ "docs":"/apidoc"}</code><button class="copy">复制</button></pre>
+
+  <h2 id="quick">30 秒跑一条：一条 recipe 出成片</h2>
+  <p>最省事的路径是 <code>POST /api/ext/build</code>：素材、角色、分镜、排队、等出片、拼接，一次调用全做完。
+    适合「我扔一堆图和一段剧情，你把它变成视频」。</p>
+  <pre><code>curl -s -X POST http://127.0.0.1:8300/api/ext/build \
+  -H "X-API-Key: $KEY" -H "Content-Type: application/json" \
+  --max-time 3600 \
+  -d '{
+    "name": "云海·回头",
+    "aspect": "9:16",
+    "style": "次世代写实 CG，电影级柔光，低饱和清冷黄昏",
+    "quality": "native",
+    "wait": true,
+    "concat": true,
+    "assets": {
+      "front.png": "data:image/png;base64,iVBORw0KGgo..."
+    },
+    "characters": [
+      {"name": "蝶", "anchor": "银白双马尾、红色耳机、粉披风白边、深色四肢、白靴，身高约五头身",
+       "images": ["front.png"], "state_name": "正面"}
+    ],
+    "shots": [
+      {"title": "S01 云海睁眼",
+       "scene": "云海翻涌，光柱从左侧斜射。@角色：蝶|",
+       "timeline": "0-2s 抬头；2-5s 镜头缓慢推近",
+       "audio": "风声、衣料摩擦",
+       "duration": 5, "characters": ["蝶"], "first_frame": "front.png"},
+      {"title": "S02 回身离开",
+       "scene": "背影走向光里。@角色：蝶|",
+       "timeline": "0-3s 转身；3-5s 走远",
+       "audio": "脚步、渐弱的弦乐",
+       "duration": 5, "characters": ["蝶"]}
+    ]
+  }'</code><button class="copy">复制</button></pre>
+  <p>返回（截断）：</p>
+  <pre><code>{
+  "ok": true,
+  "created": true,
+  "project": {"id": "p3f9a1c07", "name": "云海·回头",
+    "shots": [{"id": "s81d2f", "title": "S01 云海睁眼", "active_take": "k4a0c",
+               "video": "/media/p3f9a1c07/takes/xxx.mp4", "dur": 5.0}]},
+  "jobs": [{"id": "j9c2ab31", "status": "done", "progress": 100}],
+  "final": {"url": "/media/p3f9a1c07/final.mp4", "dur": 10.0},
+  "queue": {"ahead": 0, "depth": 0, "wait_sec": 0},
+  "failed": 0, "elapsed": 612.4
+}</code><button class="copy">复制</button></pre>
+  <pre><code># 取成片（同一把 Key 就能下）
+curl -H "X-API-Key: $KEY" -o 云海回头.mp4 \
+  http://127.0.0.1:8300/media/p3f9a1c07/final.mp4</code><button class="copy">复制</button></pre>
+  <div class="note warn"><code>wait:true</code> 时一次调用可能跑十几分钟到一小时：
+    客户端超时要给够（curl <code>--max-time 3600</code>），或者用 <code>wait:false</code> 拿 job id 自己轮询。</div>
+
+  <h2 id="ep">端点总表</h2>
+  <table>
+    <thead><tr><th>方法</th><th>路径</th><th>作用</th></tr></thead>
+    <tbody>
+      <tr><td><span class="tag get">GET</span></td><td><code>/api/ext/ping</code></td><td>探活：账号、额度、ComfyUI 是否在线、队列</td></tr>
+      <tr><td><span class="tag get">GET</span></td><td><code>/api/ext/queue</code></td><td>全局队列：谁在跑、后面几个、各自还要等多久</td></tr>
+      <tr><td><span class="tag get">GET</span></td><td><code>/api/ext/projects</code></td><td>我的画布列表</td></tr>
+      <tr><td><span class="tag get">GET</span></td><td><code>/api/ext/project/{pid}</code></td><td>画布详情：角色、分镜、每条成片地址、成片</td></tr>
+      <tr><td><span class="tag get">GET</span></td><td><code>/api/ext/job/{jid}</code></td><td>单个任务状态 + 排队位次</td></tr>
+      <tr><td><span class="tag get">GET</span></td><td><code>/api/ext/wait?ids=a,b&amp;timeout=900</code></td><td>阻塞等一批任务跑完（≤1 小时）</td></tr>
+      <tr><td><span class="tag get">GET</span></td><td><code>/api/ext/apikey</code></td><td>回显当前 Key（自检用）</td></tr>
+      <tr><td><span class="tag post">POST</span></td><td><code>/api/ext/project</code></td><td>建空画布 {name, aspect, style, logline}</td></tr>
+      <tr><td><span class="tag post">POST</span></td><td><code>/api/ext/asset?pid=&amp;name=</code></td><td>裸二进制上传素材，落 <code>uploads/</code>，回 rel</td></tr>
+      <tr><td><span class="tag post">POST</span></td><td><code>/api/ext/character</code></td><td>加角色 {pid, name, anchor, images[], state_name}</td></tr>
+      <tr><td><span class="tag post">POST</span></td><td><code>/api/ext/shot</code></td><td>加一镜或一批 {pid, shots:[...]}</td></tr>
+      <tr><td><span class="tag post">POST</span></td><td><code>/api/ext/generate</code></td><td>给镜头排队 {pid, shots:"all"|[sid], quality, lora...}</td></tr>
+      <tr><td><span class="tag post">POST</span></td><td><code>/api/ext/final</code></td><td>拼接成片 {pid}，同步等结果</td></tr>
+      <tr><td><span class="tag post">POST</span></td><td><code>/api/ext/build</code></td><td>一条 recipe 全流程（本文重点）</td></tr>
+      <tr><td><span class="tag post">POST</span></td><td><code>/api/ext/delete</code></td><td>删画布 {pid}（含全部素材文件）</td></tr>
+    </tbody>
+  </table>
+  <p>静态素材读取：工程内文件走 <code>/media/{pid}/{rel}</code>，公共库走 <code>/asset/{rel}</code>，
+    私有库走 <code>/uasset/{rel}</code>，都认 <code>X-API-Key</code>，视频支持 Range 拖进度。</p>
+
+  <h2 id="build">POST /api/ext/build 字段</h2>
+  <table>
+    <thead><tr><th>字段</th><th>必填</th><th>说明</th></tr></thead>
+    <tbody>
+      <tr><td><code>name</code></td><td>—</td><td>画布名，默认「未命名画布」</td></tr>
+      <tr><td><code>aspect</code></td><td>—</td><td><code>9:16</code>(768×1344) / <code>16:9</code>(1344×768) / <code>1:1</code> / <code>4:3</code>；默认 9:16</td></tr>
+      <tr><td><code>style</code></td><td>—</td><td>整体风格，自动注入每条前面</td></tr>
+      <tr><td><code>assets</code></td><td>—</td><td><code>{文件名: base64}</code>，可带 <code>data:image/png;base64,</code> 前缀</td></tr>
+      <tr><td><code>characters</code></td><td>—</td><td><code>[{name, anchor, images[], state_name}]</code>，第一张图设为定妆</td></tr>
+      <tr><td><code>shots</code></td><td>✓</td><td>分镜数组，字段见<a href="#script">分镜字段</a></td></tr>
+      <tr><td><code>quality</code></td><td>—</td><td><code>native</code> / <code>1080</code> / <code>1440</code></td></tr>
+      <tr><td><code>lora</code></td><td>—</td><td><code>none</code>=用工作流自带设置；或 LoRA 文件名</td></tr>
+      <tr><td><code>use_omni_ref</code></td><td>—</td><td>默认 true：角色图/场景图作为多张参考图直送模型</td></tr>
+      <tr><td><code>wait</code></td><td>—</td><td>默认 true 阻塞到出片；false 只排队</td></tr>
+      <tr><td><code>concat</code></td><td>—</td><td>默认 true：全部镜头完成后自动拼接 final.mp4</td></tr>
+      <tr><td><code>timeout</code></td><td>—</td><td>阻塞上限秒数，默认 3600</td></tr>
+      <tr><td><code>pid</code></td><td>—</td><td>追加到已有画布（只加镜头，不重建）</td></tr>
+    </tbody>
+  </table>
+
+  <h2 id="step">分步调用（要反复改的时候用）</h2>
+  <p>一条 recipe 出片适合一次成型。要试参数、单独重跑某一镜，就走分步：</p>
+  <pre><code># 1) 建画布
+PID=$(curl -s -X POST .../api/ext/project -H "X-API-Key: $KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"name":"试拍","aspect":"9:16","style":"写实 CG"}' | jq -r .project.id)
+
+# 2) 传素材（裸二进制，别包 JSON）
+curl -s -X POST ".../api/ext/asset?pid=$PID&name=front.png" \
+  -H "X-API-Key: $KEY" -H "Content-Type: image/png" --data-binary @front.png
+# → {"ok":true,"rel":"uploads/x1a2b_front.png","url":"/media/$PID/uploads/x1a2b_front.png"}
+
+# 3) 角色（images 填上一步的 rel）
+curl -s -X POST .../api/ext/character -H "X-API-Key: $KEY" -H "Content-Type: application/json" \
+  -d "{\"pid\":\"$PID\",\"name\":\"蝶\",\"anchor\":\"银白双马尾、红耳机…\",\"images\":[\"uploads/x1a2b_front.png\"]}"
+
+# 4) 分镜
+curl -s -X POST .../api/ext/shot -H "X-API-Key: $KEY" -H "Content-Type: application/json" \
+  -d "{\"pid\":\"$PID\",\"shots\":[{\"title\":\"S01\",\"scene\":\"云海。@角色：蝶|\",\"duration\":5}]}"
+
+# 5) 排队（不阻塞），拿 job id 和排队位次
+curl -s -X POST .../api/ext/generate -H "X-API-Key: $KEY" -H "Content-Type: application/json" \
+  -d "{\"pid\":\"$PID\",\"shots\":\"all\",\"quality\":\"native\"}"
+
+# 6) 等它跑完
+curl -s ".../api/ext/wait?ids=j9c2ab31&timeout=900" -H "X-API-Key: $KEY"
+
+# 7) 拼接
+curl -s -X POST .../api/ext/final -H "X-API-Key: $KEY" -H "Content-Type: application/json" -d "{\"pid\":\"$PID\"}"</code><button class="copy">复制</button></pre>
+
+  <h2 id="queue">排队与进度</h2>
+  <p>单卡串行：同一时刻只有一条任务在占显存，其余按提交顺序排队。每个任务都带位次字段：</p>
+  <table>
+    <thead><tr><th>字段</th><th>含义</th></tr></thead>
+    <tbody>
+      <tr><td><code>pos</code></td><td>0 = 正在跑；1 = 下一个；n = 后面第 n 位</td></tr>
+      <tr><td><code>ahead</code></td><td>前面还有几个任务（含正在跑的）</td></tr>
+      <tr><td><code>eta_sec</code></td><td>预计还要等多久才开始（秒）</td></tr>
+      <tr><td><code>phase</code></td><td>排队时是「排队第 N 位 · 前方 N 个任务 · 约 X 分」，跑起来后是采样步数</td></tr>
+    </tbody>
+  </table>
+  <pre><code>{"ok":true,"items":[
+   {"id":"jaaa","status":"running","pos":0,"ahead":0,"progress":42.5,"title":"…S01"},
+   {"id":"jbbb","status":"queued","pos":1,"ahead":1,"eta_sec":168,"title":"…S02"}],
+ "depth":1,"wait_sec":168,"busy":true,
+ "my":{"ahead":1,"pos":1,"eta_sec":168,"mine":{…}}}</code><button class="copy">复制</button></pre>
+  <div class="note">网页顶栏也有同一份数据：别人的任务在跑时显示「队列 N 个 · 新任务约 X 分」，
+    自己的任务排队时显示「排队 第 N 位 · 约 X 分」，点一下展开完整队列。</div>
+
+  <h2 id="params">生成参数</h2>
+  <table>
+    <thead><tr><th>参数</th><th>取值</th><th>说明</th></tr></thead>
+    <tbody>
+      <tr><td><code>quality</code></td><td>native / 1080 / 1440</td><td>native 按项目尺寸直出；1080、1440 是生成后 ffmpeg 重采样（不是细节再生）</td></tr>
+      <tr><td><code>lora</code></td><td>none / 文件名</td><td>none = 不动工作流自带设置（默认最稳）；指定文件名则现场插节点</td></tr>
+      <tr><td><code>lora_strength</code></td><td>0–2</td><td>默认 1</td></tr>
+      <tr><td><code>steps</code></td><td>4–30</td><td>默认 8（Turbo 模型 8 步就够）</td></tr>
+      <tr><td><code>duration</code></td><td>2–15</td><td>秒。按 24fps 对齐帧数</td></tr>
+      <tr><td><code>seed</code></td><td>整数</td><td>不填随机；想复现同一个画面就固定它</td></tr>
+      <tr><td><code>use_omni_ref</code></td><td>true/false</td><td>默认 true：多图原生全能参考；false 退回首帧 I2V</td></tr>
+    </tbody>
+  </table>
+  <p>可用 LoRA 列表：<code>GET /api/options</code>（同一把 Key）。</p>
+
+  <h2 id="script">分镜字段</h2>
+  <table>
+    <thead><tr><th>字段</th><th>说明</th></tr></thead>
+    <tbody>
+      <tr><td><code>title</code></td><td>镜头名，出现在产线列表里</td></tr>
+      <tr><td><code>scene</code></td><td>画面：环境、光线、构图、动作。引用角色用 <code>@角色：名字|</code>，背景用 <code>@背景：名字|</code></td></tr>
+      <tr><td><code>timeline</code></td><td>时间线：<code>0-2s …；2-5s …</code>，控制镜头运动与动作节奏</td></tr>
+      <tr><td><code>audio</code></td><td>音轨：环境声、动作声、BGM 走向。H3 会一起出声</td></tr>
+      <tr><td><code>prompt</code></td><td>整段手写提示词。填了它以后 scene/timeline/audio 不再参与拼接（想完全自己掌控时用）</td></tr>
+      <tr><td><code>duration</code></td><td>2–15 秒</td></tr>
+      <tr><td><code>first_frame</code></td><td>首帧图：素材别名或 <code>uploads/xxx.png</code></td></tr>
+      <tr><td><code>characters</code></td><td><code>["蝶"]</code>，会自动把 <code>@角色：蝶|</code> 追加进 scene</td></tr>
+      <tr><td><code>seed</code></td><td>固定随机种子</td></tr>
+    </tbody>
+  </table>
+  <div class="note warn">角色 <code>anchor</code>（外貌锚点）请写满 80 字以上、只写看得见的东西：
+    发型发色、瞳色、服装配色与材质、配饰、体型比例。它是全片一致性的地基。</div>
+
+  <h2 id="prompt">提示词铁律（H3 特有）</h2>
+  <ul>
+    <li><b>不要写负向词。</b>「不要出现文字」「避免多余手指」会被当成正向许愿照做。要什么写什么，不想要的直接不提。</li>
+    <li><b>正脸靠图不靠字。</b>身份由角色参考图锁定，文字锚点只是补充；送三视图时用正脸那张当定妆。</li>
+    <li><b>一条镜头一个动作意图。</b>5 秒塞三个动作必然糊。</li>
+    <li><b>镜头运动写清楚。</b>「镜头缓慢推近」比「有电影感」有用一百倍。</li>
+    <li><b>文字类内容别指望。</b>招牌、字幕、UI 都会变乱码，需要就后期加。</li>
+    <li><b>跨镜连续用末帧接力。</b>要在同一场景里接戏，就把上一镜最后一帧当下一镜首帧（网页「接力」按钮，API 侧用 <code>first_frame</code> 指定抽帧）。</li>
+  </ul>
+
+  <h2 id="errors">错误码</h2>
+  <table>
+    <thead><tr><th>状态</th><th>含义 / 处理</th></tr></thead>
+    <tbody>
+      <tr><td><code>401</code></td><td>没有 Key 或 Key 不对：去网页头像里重新复制</td></tr>
+      <tr><td><code>403</code></td><td>账号停用 / 无权访问这个画布 / 生成次数用完</td></tr>
+      <tr><td><code>404</code></td><td>画布、镜头、任务不存在</td></tr>
+      <tr><td><code>413</code></td><td>单个素材超过 300MB</td></tr>
+      <tr><td><code>500</code></td><td>渲染或转码失败，<code>error</code> 字段里有原始原因（多为显存不足或提示词为空）</td></tr>
+    </tbody>
+  </table>
+  <p>所有响应都是 JSON（文件流除外），失败时形如 <code>{"ok":false,"error":"原因"}</code>。</p>
+
+  <h2 id="py">Python 最小客户端</h2>
+  <pre><code>import base64, json, os, urllib.request
+
+BASE = "http://127.0.0.1:8300"
+KEY = os.environ["H3_API_KEY"]        # 网页「账号」弹窗里可复制自己的 API Key
+
+def call(path, body=None, timeout=3600):
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(BASE + path, data=data,
+        method="POST" if data else "GET",
+        headers={"X-API-Key": KEY, "Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read().decode())
+
+img = base64.b64encode(open("front.png", "rb").read()).decode()
+res = call("/api/ext/build", {
+    "name": "云海·回头", "aspect": "9:16", "style": "写实 CG，冷调黄昏",
+    "assets": {"front.png": img},
+    "characters": [{"name": "蝶", "anchor": "银白双马尾、红耳机、粉披风白边、白靴…",
+                    "images": ["front.png"]}],
+    "shots": [{"title": "S01", "scene": "云海光柱。@角色：蝶|",
+               "timeline": "0-5s 缓慢推近", "audio": "风声", "duration": 5}],
+})
+print(res["final"]["url"])          # /media/xxx/final.mp4
+</code><button class="copy">复制</button></pre>
+  <div class="note">摆好脚本后，出片只要「改 recipe → 跑一次」，不用再读一遍服务端代码。
+    想新增能力（多角色同框调度、镜头批量重跑策略）先改这一页 + 服务端，再改脚本。</div>
+</article>
+</div>
+
+<script>
+document.querySelectorAll('.copy').forEach((b) => {
+  b.addEventListener('click', async () => {
+    const code = b.parentElement.querySelector('code');
+    try {
+      await navigator.clipboard.writeText(code.innerText);
+      b.textContent = '已复制';
+    } catch (e) { b.textContent = '选中后 Ctrl+C'; }
+    setTimeout(() => { b.textContent = '复制'; }, 1400);
+  });
+});
+</script>
+</body>
+</html>

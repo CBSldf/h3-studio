@@ -1,0 +1,17 @@
+# 本地配置与运行时数据
+config.json
+studio/data/
+.state/
+__pycache__/
+*.pyc
+
+# 产物与日志
+*.mp4
+*.log
+outputs/
+
+# 编辑器
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db

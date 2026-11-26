@@ -1,0 +1,3982 @@
+#!/usr/bin/env python
+# -*- coding: utf-8 -*-
+"""H3 视界工坊 · 本地视频工作台（局域网可用手机打开）
+
+把 ComfyUI 当渲染后端，用浏览器走完一条标准流水线：
+    剧本 → 角色 → 分镜 → 入队生成 → 局部修片 → 成片导出
+
+设计要点
+- 零第三方依赖：HTTP / JSON / 文件服务全用标准库，复用 ../scripts/comfy.py 的接口。
+- 单卡串行：所有任务进一个队列，同一个时刻只有一个视频在 GPU 上，避免抢显存。
+- 分段缓存：每个镜头独立成片（take），成片只是「拼」，改哪段只重跑哪段。
+- 局部修片三条路线：时间窗口重绘 / 末段接力重绘 / 整段换种子；ffmpeg 负责抽帧与无损拼接。
+- 进度可视化：直连 ComfyUI 的 /ws 事件流读真实采样步数，断了就退回时间估算。
+
+启动
+    python studio/server.py               # 默认 8300，监听 0.0.0.0
+    python studio/server.py --port 8400
+"""
+from __future__ import annotations
+
+import base64
+import copy
+import hashlib
+import io
+import json
+import os
+import queue
+import random
+import re
+import secrets
+import shutil
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+import traceback
+import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+from collections import deque
+
+import numpy as np  # 角色抠白底用
+from PIL import Image, ImageFilter, ImageDraw  # 多视图裁正面 + 场景合成用
+
+HERE = Path(__file__).resolve().parent
+SKILL = HERE.parent
+sys.path.insert(0, str(SKILL / "scripts"))
+
+import comfy  # noqa: E402  （复用已有的配置/提交/下载能力）
+
+CFG = comfy.load_config()
+
+# ------------------------------------------------------------------ 存储位置
+# 素材默认放 studio/data（可用 STUDIO_ASSETS 指向外部目录）：
+#   projects/  项目工程（project.json + takes/frames/stills/uploads）
+#   library/   公共资产库，一级目录即分类
+#   cache/     缩略帧缓存
+# 隧道状态仍留在 studio/data —— tunnel.py 硬编码写那里，挪走就失联。
+DATA = Path(os.environ.get("STUDIO_DATA") or (HERE / "data"))   # STUDIO_DATA 可给测试实例单独一套账号
+TUNNEL_STATE = DATA / "tunnel.json"
+
+# ---- 账号：多用户，注册后要管理员审核；users.json 删掉即恢复默认 admin
+# 角色 role: admin / user；状态 status: pending（待审核）/ active / disabled（停用）
+# 配额 quota：可生成次数上限，-1 = 不限；used 已用次数
+AUTH_FILE = DATA / "auth.json"           # 旧版单账号文件，只在首次迁移时读取
+AUTH_USER = "admin"
+AUTH_DEFAULT_PASS = "h3studio"
+USERS_FILE = DATA / "users.json"
+DEFAULT_QUOTA = 20
+SESSIONS: dict = {}
+ULOCK = threading.RLock()
+_UCACHE = {"sig": None, "data": None}
+
+
+def _pw_hash(pw: str, salt: str) -> str:
+    return hashlib.sha256((salt + pw).encode("utf-8")).hexdigest()
+
+
+def load_auth() -> dict:
+    try:
+        if AUTH_FILE.is_file():
+            d = json.loads(AUTH_FILE.read_text(encoding="utf-8"))
+            if d.get("hash") and d.get("salt"):
+                return d
+    except Exception:
+        pass
+    salt = secrets.token_hex(8)
+    d = {"user": AUTH_USER, "salt": salt, "hash": _pw_hash(AUTH_DEFAULT_PASS, salt)}
+    AUTH_FILE.parent.mkdir(parents=True, exist_ok=True)
+    AUTH_FILE.write_text(json.dumps(d, ensure_ascii=False, indent=2), encoding="utf-8")
+    return d
+
+
+def save_auth(d: dict) -> None:
+    AUTH_FILE.write_text(json.dumps(d, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def new_user_rec(name: str, pw: str, role: str = "user", status: str = "pending",
+                 quota: int = DEFAULT_QUOTA, note: str = "") -> dict:
+    salt = secrets.token_hex(8)
+    return {"user": name, "salt": salt, "hash": _pw_hash(pw, salt), "role": role,
+            "status": status, "quota": int(quota), "used": 0,
+            "created": now_s(), "note": note, "apikey": new_api_key()}
+
+
+def load_users() -> dict:
+    """读账号库；首次运行时把旧的 auth.json 迁移成 admin 管理员账号。"""
+    with ULOCK:
+        try:
+            sig = USERS_FILE.stat().st_mtime_ns
+        except OSError:
+            sig = None
+        if sig is not None and _UCACHE["sig"] == sig and _UCACHE["data"]:
+            return _UCACHE["data"]
+        d = jload(USERS_FILE) or {}
+        if not (d.get("users") or {}):
+            a = load_auth()
+            name = a.get("user") or AUTH_USER
+            d = {"users": {name: {
+                "user": name, "salt": a["salt"], "hash": a["hash"],
+                "role": "admin", "status": "active", "quota": -1, "used": 0,
+                "created": now_s(), "note": "内置管理员",
+            }}}
+            jsave(USERS_FILE, d)
+        _UCACHE.update({"sig": USERS_FILE.stat().st_mtime_ns, "data": d})
+        return d
+
+
+def save_users(d: dict) -> None:
+    with ULOCK:
+        jsave(USERS_FILE, d)
+        try:
+            _UCACHE.update({"sig": USERS_FILE.stat().st_mtime_ns, "data": d})
+        except OSError:
+            _UCACHE.update({"sig": None, "data": d})
+
+
+def new_api_key() -> str:
+    return "h3k_" + secrets.token_urlsafe(24)
+
+
+def ensure_api_keys() -> None:
+    """老账号补一把外置 API 的钥匙；顺带把 admin 的钥匙写到 data/apikey.txt 方便本机脚本读取。"""
+    d = load_users()
+    users = d.get("users") or {}
+    changed = False
+    for u in users.values():
+        if not u.get("apikey"):
+            u["apikey"] = new_api_key()
+            changed = True
+    if changed:
+        save_users(d)
+    admin_key = (users.get(AUTH_USER) or users.get("admin") or {}).get("apikey")
+    if admin_key:
+        try:
+            (DATA / "apikey.txt").write_text(admin_key + "\n", encoding="utf-8")
+        except OSError:
+            pass
+
+
+def user_by_key(key: str) -> dict | None:
+    key = (key or "").strip()
+    if not key:
+        return None
+    for u in (load_users().get("users") or {}).values():
+        if u.get("apikey") and secrets.compare_digest(str(u["apikey"]), key):
+            return u
+    return None
+
+
+def get_user(name: str) -> dict | None:
+    return (load_users().get("users") or {}).get((name or "").strip())
+
+
+def user_public(u: dict) -> dict:
+    return {"user": u.get("user"), "role": u.get("role") or "user",
+            "status": u.get("status") or "active",
+            "quota": int(u.get("quota", 0) if u.get("quota") is not None else 0),
+            "used": int(u.get("used", 0) or 0),
+            "note": u.get("note") or "", "created": u.get("created") or "",
+            "apikey": u.get("apikey") or ""}
+
+
+def quota_left(u: dict) -> int:
+    q = int(u.get("quota", 0) or 0)
+    if q < 0:
+        return -1
+    return max(0, q - int(u.get("used", 0) or 0))
+
+
+def consume_quota(name: str, n: int = 1) -> None:
+    """生成前扣次；admin 不限。额度用完抛 PermissionError（接口会转成 403）。"""
+    d = load_users()
+    u = (d.get("users") or {}).get(name)
+    if not u or (u.get("role") or "user") == "admin":
+        return
+    q = int(u.get("quota", 0) or 0)
+    used = int(u.get("used", 0) or 0)
+    if q >= 0 and used + n > q:
+        raise PermissionError(f"生成次数已用完（{used}/{q} 次），请联系管理员提高额度")
+    u["used"] = used + n
+    save_users(d)
+
+
+def new_session(name: str) -> str:
+    tok = secrets.token_urlsafe(24)
+    SESSIONS[tok] = {"exp": time.time() + 7 * 86400, "user": name}
+    return tok
+
+
+def session_user(tok: str) -> dict | None:
+    """令牌 → 账号。账号被停用/删除后，旧会话立即失效。"""
+    s = SESSIONS.get(tok or "")
+    if not s:
+        return None
+    if float(s.get("exp") or 0) < time.time():
+        SESSIONS.pop(tok, None)
+        return None
+    u = get_user(s.get("user") or "")
+    if not u or u.get("status") != "active":
+        return None
+    return u
+
+
+def _pick_assets_root() -> Path:
+    raw = (os.environ.get("STUDIO_ASSETS")
+           or ((CFG.get("studio") or {}).get("assets_dir") or "")).strip()
+    if raw:
+        try:
+            p = Path(os.path.expandvars(raw)).expanduser()
+            p.mkdir(parents=True, exist_ok=True)
+            probe_file = p / ".studio_write"
+            probe_file.write_text("ok", encoding="utf-8")
+            probe_file.unlink()
+            return p
+        except Exception as e:
+            print(f"[assets] 无法使用 {raw}（{e}），退回 studio/data")
+    return DATA
+
+
+ASSETS = _pick_assets_root()
+PROJ_ROOT = ASSETS / "projects"
+LIBRARY = ASSETS / "library"          # 公共资产库：只放管理员审核通过的素材
+USERS_DIR = ASSETS / "users"          # users/<账号>/library = 该用户的私有资产库
+PENDING = ASSETS / "pending"          # 提交到公共库、等管理员审核的素材
+CACHE = ASSETS / "cache"
+WEB = HERE / "web"
+for _d in (DATA, PROJ_ROOT, LIBRARY, USERS_DIR, PENDING, CACHE, WEB):
+    _d.mkdir(parents=True, exist_ok=True)
+
+
+def safe_user_name(name: str) -> str:
+    return re.sub(r"[^\w\-.]+", "_", (name or "").strip()) or "user"
+
+
+def user_lib_dir(name: str) -> Path:
+    return USERS_DIR / safe_user_name(name) / "library"
+
+
+def lib_root_for(scope: str, user: dict | None) -> Path:
+    """scope=public → 公共库（只读，管理员可写）；否则当前用户的私有库。"""
+    if scope == "public":
+        return LIBRARY
+    if not user:
+        raise PermissionError("未登录")
+    return user_lib_dir(user["user"])
+
+
+def can_access_project(p: dict, u: dict | None) -> bool:
+    if not u:
+        return False
+    if (u.get("role") or "user") == "admin":
+        return True
+    return (p.get("owner") or AUTH_USER) == u.get("user")
+
+
+def migrate_users_data() -> None:
+    """旧的单账号数据 → 多用户：
+    · library/ 整个搬到 users/admin/library（admin 原本的资产库改为私有）
+    · 没有 owner 的旧工程归 admin
+    只跑一次，打标记文件；之后重启不会重复搬。
+    """
+    admin_lib = user_lib_dir("admin")
+    admin_lib.mkdir(parents=True, exist_ok=True)
+    flag = USERS_DIR / ".lib_migrated"
+    if not flag.is_file():
+        moved = 0
+        for f in list(LIBRARY.iterdir()):
+            dest = admin_lib / f.name
+            if dest.exists():
+                continue
+            try:
+                shutil.move(str(f), str(dest))
+                moved += 1
+            except Exception as _e:
+                print(f"[users] 迁移 {f.name} 失败：{_e}")
+        flag.write_text(now_s(), encoding="utf-8")
+        if moved:
+            print(f"[users] 旧公共库已迁移为 admin 私有库（{moved} 项）")
+    for d in PROJ_ROOT.iterdir():
+        if not (d.is_dir() and (d / "project.json").is_file()):
+            continue
+        p = jload(d / "project.json")
+        if p and not p.get("owner"):
+            p["owner"] = AUTH_USER
+            jsave(d / "project.json", p)
+
+# 旧工程从 studio/data/projects 搬到新位置，只搬一次，目标已存在就跳过
+_LEGACY_PROJ = DATA / "projects"
+if _LEGACY_PROJ.resolve() != PROJ_ROOT.resolve() and _LEGACY_PROJ.is_dir():
+    for _old in list(_LEGACY_PROJ.iterdir()):
+        if not (_old.is_dir() and (_old / "project.json").is_file()):
+            continue
+        _dest = PROJ_ROOT / _old.name
+        if _dest.exists():
+            continue
+        try:
+            shutil.move(str(_old), str(_dest))
+            print(f"[assets] 已迁移旧工程 {_old.name} → {_dest}")
+        except Exception as _e:
+            print(f"[assets] 迁移 {_old.name} 失败：{_e}")
+
+PORT = int(os.environ.get("STUDIO_PORT") or (CFG.get("studio") or {}).get("port") or 8300)
+FPS = 24
+# ComfyUI 0.46 起事件是按 sid 定向推送的：提交和 /ws 监听必须用同一个 client_id，
+# 否则永远收不到 progress，进度只能退回按耗时估算。
+CLIENT_ID = "studio-" + uuid.uuid4().hex[:8]
+ASPECTS = {"9:16": (768, 1344), "16:9": (1344, 768), "1:1": (1024, 1024), "4:3": (1152, 864)}
+
+
+# --------------------------------------------------------------------- utils
+def now_s() -> str:
+    return time.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def uid(prefix: str, n: int = 6) -> str:
+    return prefix + uuid.uuid4().hex[:n]
+
+
+def jload(p: Path, default=None):
+    try:
+        with open(p, encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return default
+
+
+def jsave(p: Path, obj) -> None:
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_suffix(p.suffix + ".tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(obj, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, p)
+
+
+def lan_ips() -> list[str]:
+    ips = []
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("8.8.8.8", 80))
+        ips.append(s.getsockname()[0])
+        s.close()
+    except Exception:
+        pass
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            ip = info[4][0]
+            if ip not in ips and not ip.startswith("127."):
+                ips.append(ip)
+    except Exception:
+        pass
+
+    def rank(ip: str):
+        # 虚拟网卡（VMware / Hyper-V / WSL）常见 172.17-31.x.1、192.168.x.1，排后面，
+        # 否则手机上打开的是宿主虚拟网段，永远连不上。
+        if ip.startswith(("169.254", "172.17", "172.18", "172.19", "172.2", "172.3")):
+            return 3
+        if ip.endswith(".1") and not ip.startswith("10."):
+            return 2
+        if ip.startswith("192.168."):
+            return 0
+        if ip.startswith("10."):
+            return 1
+        return 2
+
+    ips = [ip for ip in ips if not ip.startswith("169.254")]
+    return sorted(dict.fromkeys(ips), key=rank) or ["127.0.0.1"]
+
+
+# ------------------------------------------------------------------- ffmpeg
+def _find_ffmpeg() -> str:
+    env = os.environ.get("FFMPEG")
+    if env and Path(env).is_file():
+        return env
+    try:
+        import imageio_ffmpeg  # 本机 ComfyUI venv 自带，含 9.x 静态版
+
+        exe = imageio_ffmpeg.get_ffmpeg_exe()
+        if exe and Path(exe).is_file():
+            return exe
+    except Exception:
+        pass
+    py = CFG.get("python")
+    if py:
+        base = Path(py).resolve().parent.parent / "Lib" / "site-packages" / "imageio_ffmpeg" / "binaries"
+        if base.is_dir():
+            hits = sorted(base.glob("ffmpeg*.exe"))
+            if hits:
+                return str(hits[-1])
+    env = os.environ.get("STUDIO_FFMPEG")
+    if env and Path(env).is_file():
+        return env
+    return shutil.which("ffmpeg") or "ffmpeg"
+
+
+FFMPEG = _find_ffmpeg()
+
+
+def ff(args: list[str], timeout: int = 3600, check: bool = True) -> subprocess.CompletedProcess:
+    cmd = [FFMPEG, "-hide_banner", "-loglevel", "error", "-y"] + [str(a) for a in args]
+    p = subprocess.run(cmd, capture_output=True, timeout=timeout)
+    if check and p.returncode != 0:
+        err = p.stderr.decode("utf-8", "replace").strip().splitlines()
+        raise RuntimeError("ffmpeg 失败：" + (" | ".join(err[-4:]) or f"退出码 {p.returncode}"))
+    return p
+
+
+def probe(path: Path | str) -> dict:
+    p = subprocess.run([FFMPEG, "-hide_banner", "-i", str(path)], capture_output=True, timeout=180)
+    txt = p.stderr.decode("utf-8", "replace")
+    dur, w, h = 0.0, 0, 0
+    m = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", txt)
+    if m:
+        dur = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))
+    m2 = re.search(r"Video:.*?,\s*(\d{2,5})x(\d{2,5})", txt)
+    if m2:
+        w, h = int(m2.group(1)), int(m2.group(2))
+    return {"dur": round(dur, 3), "w": w, "h": h, "audio": "Audio:" in txt}
+
+
+def ff_frame(src: Path | str, t: float, out: Path) -> Path:
+    out.parent.mkdir(parents=True, exist_ok=True)
+    ff(["-ss", f"{max(0.0, t):.3f}", "-i", src, "-frames:v", "1", "-q:v", "2", out])
+    return out
+
+
+def ff_splice_window(src: Path, new: Path, out: Path, t1: float, t2: float,
+                     keep_audio: bool = False) -> dict:
+    """把 src 的 [t1,t2] 换成 new 的画面，窗口外逐帧保留原片。
+
+    视频按 A(0→t1) + B(new 前 win 秒) + C(t2→end) 拼接；音频同理，
+    keep_audio=True 时整条音轨沿用原片（画面变了、声音不重来）。
+    """
+    si, ni = probe(src), probe(new)
+    od, nd = si["dur"], ni["dur"]
+    if od <= 0.2:
+        raise RuntimeError("原片读不出时长，无法定位窗口")
+    t1 = max(0.0, min(float(t1), od - 0.12))
+    t2 = max(t1 + 0.12, min(float(t2), od))
+    win = t2 - t1
+    use = min(nd, win) if nd > 0 else win
+    if use <= 0.05:
+        raise RuntimeError("重绘片段为空，检查时长设置")
+
+    W = si["w"] or ni["w"] or 768
+    H = si["h"] or ni["h"] or 1344
+    vparts: list[tuple[str, str, str]] = []
+    aparts: list[tuple[str, float, float]] = []
+    if t1 > 0.04:
+        vparts.append(("0", "0", f"{t1:.3f}"))
+        aparts.append(("0", 0.0, t1))
+    vparts.append(("1", "0", f"{use:.3f}"))
+    aparts.append(("1", 0.0, use))
+    if od - t2 > 0.04:
+        vparts.append(("0", f"{t2:.3f}", f"{od:.3f}"))
+        aparts.append(("0", t2, od))
+
+    f = []
+    for i, (sid_, s, e) in enumerate(vparts):
+        f.append(f"[{sid_}:v]trim=start={s}:end={e},setpts=PTS-STARTPTS,"
+                 f"scale={W}:{H}:force_original_aspect_ratio=decrease,"
+                 f"pad={W}:{H}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps={FPS},format=yuv420p[pv{i}]")
+    f.append("".join(f"[pv{i}]" for i in range(len(vparts))) + f"concat=n={len(vparts)}:v=1:a=0[v]")
+
+    audio_ok = si["audio"] and (keep_audio or True)
+    if keep_audio and si["audio"]:
+        f.append("[0:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[aud]")
+        audio_ok = True
+    elif si["audio"] and ni["audio"]:
+        for i, (sid_, s, e) in enumerate(aparts):
+            f.append(f"[{sid_}:a]atrim=start={s:.3f}:end={e:.3f},asetpts=PTS-STARTPTS,"
+                     f"aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[pa{i}]")
+        f.append("".join(f"[pa{i}]" for i in range(len(aparts)))
+                 + f"concat=n={len(aparts)}:v=0:a=1[aud]")
+    elif si["audio"]:
+        f.append("[0:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[aud]")
+    elif ni["audio"]:
+        f.append("[1:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[aud]")
+    else:
+        audio_ok = False
+
+    args = ["-i", src, "-i", new, "-filter_complex", ";".join(f), "-map", "[v]"]
+    if audio_ok:
+        args += ["-map", "[aud]", "-c:a", "aac", "-b:a", "192k"]
+    args += ["-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p",
+             "-r", str(FPS), "-movflags", "+faststart", out]
+    ff(args)
+    info = probe(out)
+    info.update({"t1": round(t1, 3), "t2": round(t2, 3), "window": round(win, 3)})
+    return info
+
+
+def ff_concat(paths: list[Path], out: Path) -> dict:
+    if not paths:
+        raise RuntimeError("没有可拼接的片段")
+    infos = [probe(p) for p in paths]
+    total = sum(i["dur"] for i in infos)
+    same = len({(i["w"], i["h"]) for i in infos}) == 1
+    if same:
+        lst = out.with_suffix(".txt")
+        with open(lst, "w", encoding="utf-8") as f:
+            for p in paths:
+                f.write("file '" + str(p).replace("\\", "/").replace("'", "'\\''") + "'\n")
+        p = subprocess.run([FFMPEG, "-hide_banner", "-loglevel", "error", "-y",
+                            "-f", "concat", "-safe", "0", "-i", str(lst),
+                            "-c", "copy", "-movflags", "+faststart", str(out)],
+                           capture_output=True, timeout=3600)
+        if p.returncode == 0 and out.exists() and probe(out)["dur"] >= total * 0.9:
+            lst.unlink(missing_ok=True)
+            return {"dur": probe(out)["dur"], "reencoded": False}
+        lst.unlink(missing_ok=True)
+
+    W, H = infos[0]["w"] or 768, infos[0]["h"] or 1344
+    all_audio = all(i["audio"] for i in infos)
+    args: list[str] = []
+    for p in paths:
+        args += ["-i", p]
+    f = []
+    for i in range(len(paths)):
+        f.append(f"[{i}:v]scale={W}:{H}:force_original_aspect_ratio=decrease,"
+                 f"pad={W}:{H}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps={FPS},format=yuv420p[c{i}]")
+        if all_audio:
+            f.append(f"[{i}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[a{i}]")
+    f.append("".join(f"[c{i}]" for i in range(len(paths)))
+             + f"concat=n={len(paths)}:v=1:a={1 if all_audio else 0}"
+             + ("[v][a]" if all_audio else "[v]"))
+    args += ["-filter_complex", ";".join(f), "-map", "[v]"]
+    if all_audio:
+        args += ["-map", "[a]", "-c:a", "aac", "-b:a", "192k"]
+    args += ["-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p",
+             "-r", str(FPS), "-movflags", "+faststart", out]
+    ff(args)
+    return {"dur": probe(out)["dur"], "reencoded": True}
+
+
+# ------------------------------------------------------- ComfyUI 事件监听器
+class WsMonitor(threading.Thread):
+    """直连 ComfyUI /ws 读真实进度（采样步数 / 当前节点）。
+
+    连不上、被防火墙挡、版本差异都只是「没有精确进度」，
+    绝不因此让任务失败 —— 上层会退回按耗时估算。
+    """
+
+    daemon = True
+
+    def __init__(self, base_url: str, client_id: str):
+        super().__init__(name="comfy-ws")
+        self.base_url = base_url.rstrip("/")
+        self.client_id = client_id
+        self.events: dict[str, dict] = {}
+        self.lock = threading.Lock()
+        self.connected = False
+        self.last_error = ""
+
+    # --- 对外
+    def snapshot(self, pid: str) -> dict | None:
+        with self.lock:
+            return dict(self.events.get(pid) or {}) or None
+
+    # --- 内部
+    def run(self) -> None:
+        while True:
+            try:
+                self._session()
+            except Exception as e:  # 静默重连
+                self.last_error = str(e)[:200]
+            self.connected = False
+            time.sleep(3)
+
+    def _session(self) -> None:
+        u = comfy.urllib.parse.urlparse(self.base_url)
+        host, port = u.hostname or "127.0.0.1", u.port or 80
+        s = socket.create_connection((host, port), timeout=8)
+        s.settimeout(None)
+        key = base64.b64encode(os.urandom(16)).decode()
+        path = f"/ws?clientId={self.client_id}"
+        s.sendall((f"GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\n"
+                   "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+                   f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n").encode())
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            chunk = s.recv(4096)
+            if not chunk:
+                raise IOError("握手失败")
+            buf += chunk
+            if len(buf) > 65536:
+                raise IOError("握手响应过长")
+        if b" 101 " not in buf.split(b"\r\n")[0]:
+            raise IOError("服务端拒绝 WebSocket 升级")
+        self.connected = True
+        self.last_error = ""
+        cur_pid = ""
+        while True:
+            op, payload = self._read_frame(s)
+            if op is None:
+                raise IOError("连接关闭")
+            if op == 9:  # ping -> pong（客户端帧必须带掩码）
+                self._write_frame(s, 0xA, payload)
+                continue
+            if op not in (1, 2):
+                continue
+            try:
+                msg = json.loads(payload.decode("utf-8"))
+            except Exception:
+                continue
+            t = msg.get("type")
+            d = msg.get("data") or {}
+            pid = d.get("prompt_id") or cur_pid
+            if t == "execution_start":
+                cur_pid = pid = d.get("prompt_id") or ""
+                with self.lock:
+                    self.events[pid] = {"phase": "启动", "value": 0, "max": 0, "t": time.time()}
+            elif t == "executing":
+                cur_pid = pid = d.get("prompt_id") or cur_pid
+                with self.lock:
+                    ev = self.events.setdefault(pid, {})
+                    ev["node"] = d.get("node")
+                    ev["phase"] = "采样" if d.get("node") else "收尾"
+                    ev["t"] = time.time()
+            elif t == "progress":
+                with self.lock:
+                    ev = self.events.setdefault(pid, {})
+                    ev["value"] = int(d.get("value") or 0)
+                    ev["max"] = int(d.get("max") or 0)
+                    ev["phase"] = "采样"
+                    ev["t"] = time.time()
+            elif t in ("execution_success", "execution_error", "execution_interrupted"):
+                with self.lock:
+                    ev = self.events.setdefault(pid, {})
+                    ev["phase"] = {"execution_success": "已完成",
+                                   "execution_error": "报错",
+                                   "execution_interrupted": "已中断"}[t]
+                    if t == "execution_success":
+                        ev["value"] = ev.get("max") or 1
+                    ev["t"] = time.time()
+            elif t == "execution_cached":
+                with self.lock:
+                    ev = self.events.setdefault(pid, {})
+                    ev.setdefault("phase", "复用缓存")
+
+    @staticmethod
+    def _recv(s, n: int) -> bytes:
+        out = b""
+        while len(out) < n:
+            chunk = s.recv(n - len(out))
+            if not chunk:
+                raise IOError("连接中断")
+            out += chunk
+        return out
+
+    def _read_frame(self, s):
+        h = self._recv(s, 2)
+        op = h[0] & 0x0F
+        masked = bool(h[1] & 0x80)
+        ln = h[1] & 0x7F
+        if ln == 126:
+            ln = struct.unpack(">H", self._recv(s, 2))[0]
+        elif ln == 127:
+            ln = struct.unpack(">Q", self._recv(s, 8))[0]
+        mask = self._recv(s, 4) if masked else b""
+        data = self._recv(s, ln) if ln else b""
+        if masked and data:
+            data = bytes(b ^ mask[i % 4] for i, b in enumerate(data))
+        if op == 8:
+            return None, b""
+        return op, data
+
+    @staticmethod
+    def _write_frame(s, op: int, payload: bytes) -> None:
+        mask = os.urandom(4)
+        header = bytes([0x80 | op])
+        n = len(payload)
+        if n < 126:
+            header += bytes([0x80 | n])
+        elif n < 65536:
+            header += bytes([0x80 | 126]) + struct.pack(">H", n)
+        else:
+            header += bytes([0x80 | 127]) + struct.pack(">Q", n)
+        masked = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+        s.sendall(header + mask + masked)
+
+
+MONITOR: WsMonitor | None = None
+
+
+# ------------------------------------------------------------------- 项目库
+PLOCK = threading.RLock()
+
+
+def pdir(pid: str) -> Path:
+    return PROJ_ROOT / pid
+
+
+def pload(pid: str) -> dict:
+    with PLOCK:
+        p = jload(pdir(pid) / "project.json")
+    if not p:
+        raise KeyError("项目不存在")
+    return p
+
+
+def psave(p: dict) -> dict:
+    p["updated"] = now_s()
+    with PLOCK:
+        jsave(pdir(p["id"]) / "project.json", p)
+    return p
+
+
+def project_brief(p: dict) -> dict:
+    shots = p.get("shots") or []
+    takes = sum(len(s.get("takes") or []) for s in shots)
+    cover = None
+    for s in shots:
+        t = next((x for x in s.get("takes") or [] if x["id"] == s.get("active_take")), None)
+        if t:
+            cover = f"/media/{p['id']}/{t['file']}"
+            break
+    if not cover:
+        for s in shots:
+            for c in s.get("takes") or []:
+                cover = f"/media/{p['id']}/{c['file']}"
+                break
+            if cover:
+                break
+    done = sum(1 for s in shots if s.get("active_take"))
+    return {"id": p["id"], "name": p.get("name"), "logline": p.get("logline", ""),
+            "style": p.get("style", ""), "aspect": p.get("aspect", "9:16"),
+            "shots": len(shots), "takes": takes, "done": done,
+            "owner": p.get("owner") or AUTH_USER,
+            "cover": cover, "created": p.get("created"), "updated": p.get("updated"),
+            "final": p.get("final")}
+
+
+def new_project(name: str, logline: str = "", style: str = "", aspect: str = "9:16",
+                owner: str = AUTH_USER) -> dict:
+    w, h = ASPECTS.get(aspect, ASPECTS["9:16"])
+    p = {
+        "id": uid("p"), "name": name or "未命名画布", "logline": logline, "style": style,
+        "aspect": aspect, "width": w, "height": h, "owner": owner or AUTH_USER,
+        "created": now_s(), "updated": now_s(),
+        "characters": [], "backgrounds": [], "shots": [], "notes": "", "final": None,
+    }
+    pdir(p["id"]).mkdir(parents=True, exist_ok=True)
+    for sub in ("takes", "frames", "stills", "uploads"):
+        (pdir(p["id"]) / sub).mkdir(exist_ok=True)
+    psave(p)
+    return p
+
+
+def new_shot(p: dict, data: dict | None = None) -> dict:
+    data = data or {}
+    idx = len(p["shots"]) + 1
+    s = {
+        "id": uid("s"), "title": data.get("title") or f"镜头 {idx:02d}",
+        "scene": data.get("scene", ""), "timeline": data.get("timeline", ""),
+        "audio": data.get("audio", ""), "prompt": data.get("prompt", ""),
+        "final_prompt": data.get("final_prompt", ""),
+        "duration": float(data.get("duration") or 5),
+        "width": int(data.get("width") or p.get("width") or 768),
+        "height": int(data.get("height") or p.get("height") or 1344),
+        "seed": data.get("seed"), "first_frame": data.get("first_frame"),
+        "takes": [], "active_take": None, "status": "draft", "note": "",
+    }
+    p["shots"].append(s)
+    return s
+
+
+def find_shot(p: dict, sid: str) -> dict:
+    for s in p["shots"]:
+        if s["id"] == sid:
+            return s
+    raise KeyError("镜头不存在")
+
+
+def compose_prompt(shot: dict, override: str | None = None, p: dict | None = None) -> str:
+    """按 skill 规范把「画面 / 时间线 / 音轨」拼成 H3 三段式提示词。"""
+    if override:
+        return resolve_tokens(override, p) if p else override
+    if shot.get("prompt"):
+        return resolve_tokens(shot["prompt"], p) if p else shot["prompt"]
+    scene = (shot.get("scene") or "").strip()
+    tl = (shot.get("timeline") or "").strip()
+    au = (shot.get("audio") or "").strip()
+    parts = [scene] if scene else []
+    if tl:
+        parts.append("Timeline: " + tl)
+    if au:
+        parts.append("Audio: " + au)
+    out = "\n\n".join(parts)
+    return resolve_tokens(out, p) if p else out
+
+
+# 剧本里的引用块：@角色：光崽|姿态：躺卧|  @背景：草地|
+RE_CHAR_REF = re.compile(r"@角色[:：]\s*([^|@\n]+)(?:\|\s*姿态[:：]\s*([^|@\n]+))?\|?")
+RE_BG_REF = re.compile(r"@背景[:：]\s*([^|@\n]+)\|?")
+
+
+def resolve_tokens(text: str, p: dict | None) -> str:
+    """把引用块展开成模型能读懂的自然语言；角色/背景再多也能按名字区分。"""
+    if not text or "@" not in text or not p:
+        return text
+    chars = {(c.get("name") or "").strip(): c for c in (p.get("characters") or [])}
+    bgs = {(b.get("name") or "").strip(): b for b in (p.get("backgrounds") or [])}
+
+    def crepl(m):
+        name = m.group(1).strip()
+        pose = (m.group(2) or "").strip()
+        c = chars.get(name)
+        bits = [f"角色「{name}」"]
+        anchor = ((c or {}).get("anchor") or "").strip()
+        if anchor:
+            bits.append("外貌：" + anchor)
+        if pose:
+            bits.append("当前姿态：" + pose)
+        bits.append("严格保持同一张脸、同一发型、同一套服装，不要换人、不要换装")
+        return "（" + "，".join(bits) + "）"
+
+    def brepl(m):
+        name = m.group(1).strip()
+        desc = ((bgs.get(name) or {}).get("desc") or "").strip()
+        if desc:
+            return f"（背景「{name}」：{desc}；环境、光线、色调必须与该背景一致，不要自行发挥场景）"
+        return f"（背景「{name}」；画面环境、光线、色调必须与该背景一致，不要自行发挥场景）"
+
+    text = RE_CHAR_REF.sub(crepl, text)
+    text = RE_BG_REF.sub(brepl, text)
+    return text
+
+
+def shot_refs(shot: dict) -> dict:
+    """读出这一镜引用了哪些角色 / 背景（原始 token）。"""
+    raw = "\n".join([shot.get("scene") or "", shot.get("timeline") or "", shot.get("prompt") or ""])
+    chars = [m.group(1).strip() for m in RE_CHAR_REF.finditer(raw)]
+    bgs = [m.group(1).strip() for m in RE_BG_REF.finditer(raw)]
+    return {"characters": chars, "backgrounds": bgs}
+
+
+def find_background(p: dict, name: str) -> dict | None:
+    for b in p.get("backgrounds") or []:
+        if (b.get("name") or "").strip() == name.strip():
+            return b
+    return None
+
+
+def active_character(p: dict) -> dict | None:
+    chars = p.get("characters") or []
+    if not chars:
+        return None
+    cid = p.get("active_character")
+    c = next((x for x in chars if x["id"] == cid), None)
+    if c is None:
+        c = next((x for x in chars if x.get("still")), chars[0])
+    return c
+
+
+def character_anchor_text(p: dict) -> str:
+    """把激活角色的名字 + 外貌锚点拼成一段提示词，注入每个镜头保持一致性。"""
+    c = active_character(p)
+    if not c:
+        return ""
+    name = (c.get("name") or "").strip()
+    anchor = (c.get("anchor") or "").strip()
+    if not name and not anchor:
+        return ""
+    parts = []
+    if name:
+        parts.append(f"主要角色「{name}」")
+    if anchor:
+        parts.append(f"外貌锚点：{anchor}")
+    return "全程严格保持角色一致性：" + "，".join(parts) + "。"
+
+
+def require_strong_anchor(p: dict, ch: dict) -> str:
+    """身份锚点太短=模型没有可用身份信息，宁可拒绝出片也不要放飞。"""
+    a = (ch.get("anchor") or "").strip()
+    if len(a) < 30:
+        raise RuntimeError(
+            f"角色「{ch.get('name')}」的外貌锚点只有 {len(a)} 字，无法锁定身份。"
+            "请在「角色」页把 anchor 写满 80 字以上：脸型/五官/发型发色/服装配色/标志配饰/体型，"
+            "缺一不可。背影图尤其要把正面特征写全。"
+        )
+    return a
+
+
+def find_background_image(p: dict, shot: dict) -> tuple[str | None, dict | None]:
+    """按三优先级找这一镜的背景图：shot 显式指定 > @背景引用 > 项目背景库第一张。"""
+    # 1) 镜头里直接指定的背景图
+    for key in ("background_image", "bg_file", "backdrop"):
+        rel = (shot.get(key) or "").strip()
+        if rel and (pdir(p["id"]) / rel).is_file():
+            return rel, None
+    # 2) 剧情里 @背景：名字 引用
+    refs = shot_refs(shot)
+    for name in refs["backgrounds"]:
+        b = find_background(p, name)
+        if b and b.get("file") and (pdir(p["id"]) / b["file"]).is_file():
+            return b["file"], b
+    # 3) 项目背景库兜底
+    for b in p.get("backgrounds") or []:
+        if b.get("file") and (pdir(p["id"]) / b["file"]).is_file():
+            return b["file"], b
+    return None, None
+
+
+# --------------------------------------------------------------- 通用：提示词清洗 + 多视图裁正面
+# 用户常在提示词末尾写「负向：...」。MiniMax H3 没有独立负向通道，
+# 这段会整段进正向，等于反向许愿（写「不要人脸」反而催出人脸）。统一剥离。
+RE_NEG_MARK = re.compile(r"(?:负向|负面|negative\s*prompt)\s*[:：]", re.IGNORECASE)
+RE_NEG_TAIL = re.compile(r"(?:\n\s*\n|<Picture\s*\d+\s*>|ref_images)", re.IGNORECASE)
+
+
+def strip_negative_block(text: str) -> tuple[str, str]:
+    """剥离「负向：...」段（不要求独立成行），返回（正向, 负向原文）。
+    负向段截止到空行或图片绑定段之前，后面的内容原样保留。"""
+    if not text:
+        return text, ""
+    m = RE_NEG_MARK.search(text)
+    if not m:
+        return text, ""
+    rest = text[m.end():]
+    t = RE_NEG_TAIL.search(rest)
+    cut = t.start() if t else len(rest)
+    neg = rest[:cut].strip(" \u3000:：;；,，。\n\r\t")
+    keep = (text[:m.start()].rstrip() + "\n\n" + rest[cut:].lstrip()).strip()
+    return keep, neg
+
+
+def _is_multi_view(img: Image.Image) -> bool:
+    """横拼多视图（三视图≈1.78，两视图≈2.0）。阈值 1.6 避免误伤 3:2=1.5 的普通横构背景图。"""
+    return img.size[0] / max(img.size[1], 1) > 1.6
+
+
+def extract_single_character(src: Path, out: Path) -> tuple[Path, bool]:
+    """
+    定妆图若是横向多视图拼图，自动裁出最左一份（约定为正面）。竖图/单人原样返回。
+    返回 (用于首帧的图, 是否发生裁剪)。
+    """
+    with Image.open(src) as im0:
+        im = im0.convert("RGB")
+        if not _is_multi_view(im):
+            return src, False
+        w, h = im.size
+        parts = 3 if w / h >= 1.7 else 2
+        cw = w // parts
+        out.parent.mkdir(parents=True, exist_ok=True)
+        im.crop((int(cw * 0.03), 0, int(cw * 0.97), h)).save(out)
+        return out, True
+
+
+def _cutout_white_bg(im: Image.Image) -> Image.Image:
+    """连通域抠白底：只抠与画面边缘相连的近白区域，避免误抠白毛/白靴。"""
+    arr = np.asarray(im.convert("RGB")).astype(int)
+    mx = arr.max(axis=2)
+    mn = arr.min(axis=2)
+    near_white = (mn > 210) & ((mx - mn) < 28)
+    h, w = near_white.shape
+    vis = np.zeros((h, w), bool)
+    dq = deque()
+    for x in range(w):
+        for y in (0, h - 1):
+            if near_white[y, x]:
+                vis[y, x] = True; dq.append((x, y))
+    for y in range(h):
+        for x in (0, w - 1):
+            if near_white[y, x]:
+                vis[y, x] = True; dq.append((x, y))
+    while dq:
+        x, y = dq.popleft()
+        for nx, ny in ((x + 1, y), (x - 1, y), (x, y + 1), (x, y - 1)):
+            if 0 <= nx < w and 0 <= ny < h and not vis[ny, nx] and near_white[ny, nx]:
+                vis[ny, nx] = True; dq.append((nx, ny))
+    # 再扩张两轮，吃掉角色边缘的白边过渡带
+    for _ in range(2):
+        ext = vis.copy()
+        ext[1:-1, 1:-1] |= (near_white[1:-1, 1:-1] &
+                            (vis[:-2, 1:-1] | vis[2:, 1:-1] | vis[1:-1, :-2] | vis[1:-1, 2:]))
+        vis = ext
+    alpha = Image.fromarray(np.where(vis, 0, 255).astype(np.uint8))
+    alpha = alpha.filter(ImageFilter.GaussianBlur(0.8)).filter(ImageFilter.MinFilter(3))
+    out = im.convert("RGBA")
+    out.putalpha(alpha)
+    return out
+
+
+def compose_scene_frame(char_src: Path, bg_src: Path, out: Path,
+                        w: int, h: int) -> Path:
+    """
+    把角色定妆图（自动裁正面+抠白底）合成到背景图上，生成一张
+    「角色站在目标场景里」的完整首帧——解决 H3 只有一个图片输入口、
+    角色图与背景图无法同时进入模型的根本限制。
+    输出尺寸严格为 w×h（项目比例），不会像 crop 那样裁掉角色头部。
+    """
+    # 1) 多视图裁正面
+    front = out.parent / f"_front_{out.stem}.png"
+    use, _ = extract_single_character(char_src, front)
+    # 2) 抠白底
+    char = _cutout_white_bg(Image.open(use).convert("RGBA"))
+    cw, ch = char.size
+    # 3) 等比缩放到画面高度的 88%
+    th = max(1, int(h * 0.88))
+    tw = max(1, int(cw * th / ch))
+    if tw > w * 0.72:  # 太宽就按宽度回缩
+        tw = int(w * 0.72); th = int(ch * tw / cw)
+    char = char.resize((tw, th), Image.LANCZOS)
+    # 4) 背景 cover 铺满目标画布
+    bg = Image.open(bg_src).convert("RGB")
+    bw, bh = bg.size
+    sc = max(w / bw, h / bh)
+    bg = bg.resize((max(1, int(bw * sc)), max(1, int(bh * sc))), Image.LANCZOS)
+    bx = (bg.width - w) // 2; by = (bg.height - h) // 2
+    canvas = bg.crop((bx, by, bx + w, by + h)).convert("RGBA")
+    # 5) 角色放在画面右三分一处，脚接近底部
+    cx = int(w * 0.60); cy = h - th - int(h * 0.03)
+    cx = max(0, min(cx, w - tw)); cy = max(0, cy)
+    # 接地阴影
+    sh = Image.new("RGBA", (tw, th), (0, 0, 0, 0))
+    ImageDraw.Draw(sh).ellipse((tw * 0.15, th * 0.93, tw * 0.85, th * 0.99), fill=(0, 0, 0, 90))
+    sh = sh.filter(ImageFilter.GaussianBlur(14))
+    canvas.alpha_composite(sh, (cx, min(cy + int(th * 0.02), h - 1)))
+    canvas.alpha_composite(char, (cx, cy))
+    out.parent.mkdir(parents=True, exist_ok=True)
+    canvas.convert("RGB").save(out)
+    # 清理中间正面图
+    if front.exists() and front != char_src:
+        try: front.unlink()
+        except OSError: pass
+    return out
+
+
+def build_keyframe_prompt(p: dict, shot: dict, ch: dict, anchor: str,
+                          w: int, h: int, has_bg: bool) -> str:
+    """把角色身份锚 + 背景 + 剧情绑成一条关键帧提示词。"""
+    name = (ch.get("name") or "角色").strip()
+    base = compose_prompt(shot, None, p)
+    # 去掉引用块展开后的冗余括号说明，保留纯画面
+    head = (
+        f"单张静态关键帧，画中只有一位角色：{name}。\n"
+        f"【身份硬约束】严格按以下外貌绘制，逐项不得更改：{anchor}\n"
+        f"正脸朝向镜头，头部完整无遮挡；"
+        f"同一张脸、同一发型发色、同一套服装配色、同一体型，不要换人、不要换装。\n"
+    )
+    if has_bg:
+        head += (
+            "【背景融合】把该角色放进本镜指定的环境：环境、光线方向、色调、地标严格按画面描述，"
+            "角色与背景的光照和透视要一致，不要出现首帧里没有的建筑或道具。\n"
+        )
+    else:
+        head += (
+            "【背景】按画面描述生成环境（当前未登记背景图，场景细节靠文字，"
+            "如需精确请到项目里登记背景图）。\n"
+        )
+    head += f"【本镜剧情】{base}\n" if base else ""
+    head += f"画面比例 {w}x{h}，电影感构图，角色完整入镜，无文字无水印。"
+    return head
+
+
+def character_image_for_shot(p: dict, shot: dict, ch: dict) -> Path | None:
+    """取角色当前姿态图；没有姿态图就用定妆图。原图直接送全能参考，不做裁剪/合成。"""
+    pose = ""
+    m = RE_CHAR_REF.search("\n".join([shot.get("scene") or "", shot.get("prompt") or ""]))
+    if m and m.group(2):
+        pose = m.group(2).strip()
+    st = next((s for s in (ch.get("states") or [])
+               if s["id"] == (pose or ch.get("state")) or (s.get("name") or "").strip() == pose), None)
+    rel = (st and st.get("file")) or ch.get("still")
+    if rel and (pdir(p["id"]) / rel).is_file():
+        return pdir(p["id"]) / rel
+    return None
+
+
+def omni_character_ref(p: dict, src: Path) -> Path:
+    """多视图定妆拼图（三视图）直接当参考图会让模型随机挑一个朝向（常见挑到背面）。
+    这里只把最左的正面视图裁出来当身份参考，不做任何背景合成；单图原样返回。"""
+    try:
+        with Image.open(src) as im0:
+            if not _is_multi_view(im0):
+                return src
+    except Exception:
+        return src
+    out = pdir(p["id"]) / "frames" / f"omni_front_{src.stem}.png"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    if out.is_file() and out.stat().st_mtime_ns > src.stat().st_mtime_ns:
+        return out
+    use, cropped = extract_single_character(src, out)
+    return use if cropped else src
+
+
+def omni_reference_specs(p: dict, shot: dict, prm: dict | None = None) -> list[dict]:
+    """原生全能参考图：角色（含多视图原图）+ 场景 + 显式参考图，最多 9 张。
+    顺序就是 <Picture 1...N>，不再把角色和背景裁切拼成一张首帧。"""
+    specs: list[dict] = []
+    refs = shot_refs(shot)
+    cands = [c for c in (p.get("characters") or [])
+             if (c.get("name") or "").strip() in refs["characters"]]
+    for ch in cands[:9]:
+        src = character_image_for_shot(p, shot, ch)
+        if not src:
+            continue
+        # 多视图拼图只取正面一版作身份参考，避免模型挑到背面/侧面
+        src = omni_character_ref(p, src)
+        # 全能参考以图片身份为主；锚点只做文字补充，空/短锚点不再阻断出片
+        anchor = (ch.get("anchor") or "").strip()
+        specs.append({"path": src, "role": "character",
+                      "label": (ch.get("name") or "角色").strip(), "desc": anchor})
+
+    bg_rel, bg_obj = find_background_image(p, shot)
+    if bg_rel and (pdir(p["id"]) / bg_rel).is_file():
+        desc = ((bg_obj or {}).get("desc") or "").strip() if bg_obj else ""
+        specs.append({"path": pdir(p["id"]) / bg_rel, "role": "background",
+                      "label": ((bg_obj or {}).get("name") or "场景").strip() if bg_obj else "场景",
+                      "desc": desc})
+
+    for key in ("reference_images", "ref_images"):
+        for rel in shot.get(key) or []:
+            rel = (rel or "").strip()
+            if rel and (pdir(p["id"]) / rel).is_file():
+                specs.append({"path": pdir(p["id"]) / rel, "role": "reference",
+                              "label": Path(rel).stem, "desc": "额外视觉参考"})
+    return specs[:9]
+
+
+def omni_binding_text(specs: list[dict]) -> str:
+    """把参考图顺序写成 MiniMax H3 原生 <Picture N> 绑定说明。"""
+    lines = []
+    for i, s in enumerate(specs, 1):
+        label = s.get("label") or "参考"
+        desc = (s.get("desc") or "").strip()
+        if s.get("role") == "character":
+            lines.append(f"<Picture {i}> is the identity reference for {label}. "
+                         f"{desc} Preserve the exact face/head, hair, outfit colors, signature accessories and body proportions from this picture in every frame.")
+        elif s.get("role") == "background":
+            lines.append(f"<Picture {i}> is the location reference for {label}. "
+                         f"{desc} Preserve the place, layout, light direction and color palette from this picture.")
+        else:
+            lines.append(f"<Picture {i}> is an additional visual reference: {label}. "
+                         f"{desc} Use it only where it helps the shot.")
+    return "\n\n".join(lines)
+
+
+def attach_omni_refs(wf: dict, uploaded: list[str]) -> None:
+    """把上传后的图挂到 MiniMaxH3ReferenceToVideo 的自动增长图片口。"""
+    node = wf["6"]
+    for i, ref in enumerate(uploaded[:9]):
+        nid = str(100 + i)
+        wf[nid] = {"class_type": "LoadImage", "_meta": {"title": f"全能参考图 {i + 1}"},
+                   "inputs": {"image": ref}}
+        node["inputs"][f"ref_images.ref_image_{i}"] = [nid, 0]
+
+
+def omni_ref_records(pid: str, specs: list[dict]) -> list[dict]:
+    out = []
+    for i, s in enumerate(specs, 1):
+        try:
+            rel = str(s["path"].relative_to(pdir(pid))).replace("\\", "/")
+        except ValueError:
+            rel = s["path"].name
+        out.append({"index": i, "role": s.get("role"), "label": s.get("label"), "file": rel})
+    return out
+
+
+# --------------------------------------------------------------- 工作流拼装
+def wf_load(name: str) -> dict:
+    return copy.deepcopy(comfy.load_workflow(CFG, name))
+
+
+def wf_nodes(wf: dict, cls: str) -> list[str]:
+    return [k for k, v in wf.items() if isinstance(v, dict) and v.get("class_type") == cls]
+
+
+def wf_set(wf: dict, cls: str, field: str, value) -> bool:
+    for k in wf_nodes(wf, cls):
+        if field in wf[k].get("inputs", {}):
+            wf[k]["inputs"][field] = value
+            return True
+    # 兜底：任何拥有该字段且未被连线的节点（例如 t2i 用 CLIPTextEncode.text）
+    for v in wf.values():
+        ins = v.get("inputs") or {}
+        if field in ins and not isinstance(ins[field], list):
+            ins[field] = value
+            return True
+    return False
+
+
+def wf_first(wf: dict, cls: str) -> str | None:
+    return next((k for k, v in wf.items() if v.get("class_type") == cls), None)
+
+
+def _rewire_model(wf: dict, from_node: str, to_node: str) -> None:
+    for k, v in wf.items():
+        if k == to_node:
+            continue
+        for fld, val in list((v.get("inputs") or {}).items()):
+            if fld == "model" and isinstance(val, list) and len(val) == 2 and str(val[0]) == str(from_node):
+                v["inputs"][fld] = [to_node, 0]
+
+
+def wf_apply_lora(wf: dict, name: str, strength: float = 1.0, low_vram: bool = False) -> bool:
+    """选用 LoRA：没有 LoRA 节点就现场插一个，并把 model 链接改道。
+    这样同一套工作流既能跑纯主模型，也能挂任意本地 LoRA，不用改 JSON 文件。"""
+    unet = wf_first(wf, "UNETLoader")
+    if not unet or not name:
+        return False
+    ln = wf_first(wf, "MiniMaxH3TurboLoRA")
+    if ln:
+        wf[ln]["inputs"].update({"lora_name": name, "strength": float(strength)})
+        if "low_vram" in wf[ln]["inputs"]:
+            wf[ln]["inputs"]["low_vram"] = bool(low_vram)
+        return True
+    nid = str(max([int(k) for k in wf if str(k).isdigit()] or [0]) + 1)
+    wf[nid] = {"class_type": "MiniMaxH3TurboLoRA",
+               "inputs": {"model": [unet, 0], "lora_name": name,
+                          "strength": float(strength), "low_vram": bool(low_vram)}}
+    _rewire_model(wf, unet, nid)
+    return True
+
+
+def wf_strip_lora(wf: dict) -> bool:
+    """不挂 LoRA：把 LoRA 节点从链路上摘掉，model 直连主模型。"""
+    ln = wf_first(wf, "MiniMaxH3TurboLoRA")
+    if not ln:
+        return False
+    src = (wf[ln].get("inputs") or {}).get("model") or [wf_first(wf, "UNETLoader"), 0]
+    _rewire_model(wf, ln, str(src[0]))
+    wf.pop(ln, None)
+    return True
+
+
+LORA_HINTS = [
+    ("fl2v_turbo", "8 步 Turbo 加速（首尾帧/接力专用）",
+     "把采样压到 8 步的蒸馏 LoRA，接力、首尾帧锚定这类「起止画面都给定」的镜头最稳。"
+     "纯 I2V 时动作幅度会略收，适合要一致不要花活的镜头。"),
+    ("remix", "Remix 加速",
+     "Remix 系列配套加速 LoRA，速度优先。角色细节弱于主模型原生，只在赶时间时用。"),
+    ("h3", "H3 系列 LoRA（未登记说明）",
+     "本地扫到的 H3 相关 LoRA，未内置调参经验。建议强度 0.6–0.8 先小样验证。"),
+]
+
+
+def lora_dirs() -> list[Path]:
+    dirs = [ASSETS / "models" / "loras"]
+    env = os.environ.get("H3_LORA_DIR")
+    if env:
+        dirs.insert(0, Path(env))
+    root = CFG.get("models_root") or CFG.get("comfy_root")
+    if root:
+        dirs.append(Path(root) / "loras")
+        dirs.append(Path(root) / "models" / "loras")
+    return dirs
+
+
+def lora_catalog() -> list[dict]:
+    """LoRA 选项：内置「不用 LoRA」+ 本地扫到的 H3 相关文件（带用途说明）。"""
+    out = [{"id": "none", "name": "", "label": "默认（不额外加载 LoRA）",
+            "desc": "沿用工作流自带设置：全能参考走 Remix 主模型，I2V 接力自动带 8 步 Turbo LoRA。"
+                    "身份一致性最好，拿不准就选这个。",
+            "tag": "推荐"}]
+    seen = set()
+    for d in lora_dirs():
+        try:
+            files = sorted(d.glob("*.safetensors"))
+        except OSError:
+            continue
+        for f in files:
+            low = f.name.lower()
+            if not (("minimax" in low) or low.startswith("h3") or "_h3_" in low):
+                continue
+            if f.name in seen:
+                continue
+            seen.add(f.name)
+            label, desc = f.name, "本地 LoRA，未内置说明。"
+            for kw, lab, de in LORA_HINTS:
+                if kw in low:
+                    label, desc = lab, de
+                    break
+            out.append({"id": f.name, "name": f.name, "label": label,
+                        "desc": desc, "tag": "本地"})
+    return out
+
+
+QUALITY_OPTIONS = [
+    {"id": "native", "label": "原生（项目尺寸）", "desc": "按项目画幅直接出片，速度最快，写到卡上的就是原生像素。",
+     "upscale": None, "tag": "默认"},
+    {"id": "1080", "label": "二采 1080p", "desc": "先按原生生成，再用 Lanczos 重采样到 1080 短边并轻度锐化。"
+     "画面更清楚、上传平台更吃香，代价是多一次编码，慢十几秒。", "upscale": 1080, "tag": "更清晰"},
+    {"id": "1440", "label": "二采 1440p", "desc": "同上但目标 1440 短边，适合要投大屏/裁切的片子，编码更久。",
+     "upscale": 1440, "tag": "大屏"},
+]
+
+# --------------------------------------------------------------- 视频缩略帧
+POSTER_LOCK = threading.Lock()
+POSTER_DONE: set[str] = set()
+
+
+def take_poster(pid: str, take: dict, force: bool = False) -> Path | None:
+    """取 take 的封面图：存在 take 旁边（<name>_p.jpg），静态文件直接给浏览器，
+    不再每次请求都拉一遍 ffmpeg——之前 20 多条 take 同时抽帧，浏览器抢不到就全显示「无封面」。"""
+    rel = take.get("file") or ""
+    if not rel:
+        return None
+    src = pdir(pid) / rel
+    if not src.is_file():
+        return None
+    out = src.with_name(src.stem + "_p.jpg")
+    if out.is_file() and not force and out.stat().st_mtime >= src.stat().st_mtime and out.stat().st_size > 0:
+        return out
+    args = ["-ss", "0.2", "-i", src, "-frames:v", "1", "-vf", "scale=480:-2", "-q:v", "5", out]
+    with POSTER_LOCK:
+        try:
+            ff(args, timeout=90)
+        except Exception:
+            try:
+                ff(["-i", src, "-frames:v", "1", "-vf", "scale=480:-2", "-q:v", "5", out], timeout=90)
+            except Exception:
+                return None
+    return out if out.is_file() and out.stat().st_size > 0 else None
+
+
+def decorate_posters(p: dict) -> None:
+    """给每条 take 补 poster 字段（只标已存在的，不在这里抽帧，避免拖慢接口）。"""
+    pid = p["id"]
+    for s in p.get("shots") or []:
+        for t in s.get("takes") or []:
+            rel = t.get("file") or ""
+            if not rel:
+                continue
+            jp = pdir(pid) / rel
+            cand = jp.with_name(jp.stem + "_p.jpg")
+            if cand.is_file() and cand.stat().st_size > 0:
+                t["poster"] = f"/media/{pid}/takes/{cand.name}"
+
+
+def prefill_posters_async(pid: str) -> None:
+    """后台补齐缺失封面（每个项目一次，串行，绝不并发抢 CPU）。"""
+    if pid in POSTER_DONE:
+        return
+    POSTER_DONE.add(pid)
+
+    def run():
+        try:
+            p = pload(pid)
+            for s in p.get("shots") or []:
+                for t in s.get("takes") or []:
+                    take_poster(pid, t)
+        except Exception:
+            if os.environ.get("STUDIO_DEBUG"):
+                traceback.print_exc()
+
+    threading.Thread(target=run, daemon=True).start()
+
+
+def resample_take(src: Path, short_side: int) -> Path:
+    """二采：把成片重采样到指定短边（Lanczos + 轻锐化），原地替换。"""
+    info = probe(src)
+    w, h = info["w"], info["h"]
+    vf = (f"scale=-2:{short_side}:flags=lanczos,unsharp=5:5:0.45:5:5:0"
+          if w >= h else f"scale:{short_side}:-2:flags=lanczos,unsharp=5:5:0.45:5:5:0")
+    tmp = src.with_name(src.stem + f"_q{short_side}.mp4")
+    ff(["-i", src, "-vf", vf, "-c:v", "libx264", "-crf", "16", "-preset", "medium",
+        "-pix_fmt", "yuv420p", "-c:a", "copy", "-movflags", "+faststart", tmp], timeout=3600)
+    src.unlink(missing_ok=True)
+    tmp.replace(src)
+    return src
+
+
+def comfy_upload(path: Path) -> str:
+    boundary = "----studio" + uuid.uuid4().hex
+    content = Path(path).read_bytes()
+    body = b""
+    for key, val in (("type", "input"), ("overwrite", "true")):
+        body += (f"--{boundary}\r\nContent-Disposition: form-data; name=\"{key}\"\r\n\r\n{val}\r\n").encode()
+    body += (f"--{boundary}\r\nContent-Disposition: form-data; name=\"image\"; "
+             f"filename=\"{Path(path).name}\"\r\nContent-Type: application/octet-stream\r\n\r\n").encode()
+    body += content + b"\r\n" + f"--{boundary}--\r\n".encode()
+    req = comfy.urllib.request.Request(
+        CFG["base_url"].rstrip("/") + "/upload/image", data=body,
+        headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
+    with comfy._open(req, timeout=300) as r:
+        res = json.loads(r.read().decode())
+    return f"{res['subfolder']}/{res['name']}" if res.get("subfolder") else res["name"]
+
+
+def comfy_submit(wf: dict) -> str:
+    payload = {"prompt": wf, "client_id": CLIENT_ID}
+    import urllib.error
+
+    try:
+        r = comfy.post(CFG, "/prompt", payload)
+    except urllib.error.HTTPError as e:
+        raw = e.read().decode("utf-8", "replace")
+        try:
+            data = json.loads(raw)
+        except Exception:
+            raise RuntimeError(f"提交失败 HTTP {e.code}: {raw[:500]}")
+        msgs = []
+        for node_id, err in (data.get("node_errors") or {}).items():
+            cls = err.get("class_type")
+            for m in err.get("errors") or []:
+                msgs.append(f"#{node_id} {cls}: {m.get('message')} {m.get('details') or ''}".strip())
+        if not msgs and data.get("error"):
+            msgs.append(json.dumps(data["error"], ensure_ascii=False)[:400])
+        raise RuntimeError("工作流被拒绝：\n" + "\n".join(msgs or [raw[:400]]))
+    return r["prompt_id"]
+
+
+def comfy_fetch(files: list[dict], dest_dir: Path, stem: str) -> list[Path]:
+    saved = []
+    for f in files:
+        q = comfy.urllib.parse.urlencode({"filename": f["filename"],
+                                          "subfolder": f.get("subfolder", ""),
+                                          "type": f.get("type", "output")})
+        url = CFG["base_url"].rstrip("/") + "/view?" + q
+        ext = Path(f["filename"]).suffix or ".mp4"
+        dest = dest_dir / f"{stem}{ext}"
+        with comfy._open(url, timeout=900) as r, open(dest, "wb") as fh:
+            while True:
+                chunk = r.read(1 << 20)
+                if not chunk:
+                    break
+                fh.write(chunk)
+        saved.append(dest)
+    return saved
+
+
+# ------------------------------------------------------------------ 任务队列
+JOBS: dict[str, dict] = {}
+JORDER: list[str] = []
+JQ: "queue.Queue[str]" = queue.Queue()
+JLOCK = threading.RLock()
+
+
+GEN_KINDS = {"take", "keyframe", "still", "repair_window", "repair_tail", "repair_fresh"}
+
+
+def job_new(kind: str, title: str, pid: str, params: dict, est: float = 300,
+            user: str = "") -> dict:
+    # 真正吃显存的生成任务扣一次配额（合成成片 / 导出只跑 ffmpeg，不扣）
+    if kind in GEN_KINDS and user:
+        consume_quota(user)
+    j = {"id": uid("j", 8), "kind": kind, "title": title, "project": pid, "params": params,
+         "owner": user, "status": "queued", "progress": 0, "phase": "排队中",
+         "error": "", "result": None,
+         "created": now_s(), "started": None, "ended": None, "elapsed": 0,
+         "est": est, "prompt_id": None}
+    with JLOCK:
+        JOBS[j["id"]] = j
+        JORDER.append(j["id"])
+        del JORDER[:-200]
+        _QSTAT["v"] = None
+    JQ.put(j["id"])
+    return j
+
+
+_QSTAT = {"t": 0.0, "v": None}
+
+
+def _job_remaining(j: dict) -> float:
+    """单个任务还要跑多久：有真实进度就按速度外推，没有就退回估算。"""
+    est = float(j.get("est") or 300)
+    el = float(j.get("elapsed") or 0)
+    pr = float(j.get("progress") or 0)
+    if pr > 3:
+        return max(5.0, el * (100.0 - pr) / pr)
+    return max(10.0, est - el)
+
+
+def queue_stats(fresh: bool = False) -> dict:
+    """全局排队快照：谁是正在跑的，后面每个人前面还压着几个任务、大概等多久。"""
+    now = time.time()
+    if not fresh and _QSTAT["v"] is not None and now - _QSTAT["t"] < 0.4:
+        return _QSTAT["v"]
+    with JLOCK:
+        ordered = [dict(JOBS[i]) for i in JORDER
+                   if i in JOBS and JOBS[i].get("status") in ("running", "queued")]
+    # JORDER 就是提交顺序，天然 FIFO；正在跑的那条必定在最前面
+    live = [j for j in ordered if j.get("status") == "running"] + \
+           [j for j in ordered if j.get("status") == "queued"]
+    items: list[dict] = []
+    acc = 0.0
+    for i, j in enumerate(live):
+        running = j.get("status") == "running"
+        items.append({
+            "id": j["id"], "title": j.get("title") or "", "kind": j.get("kind"),
+            "owner": j.get("owner") or "", "project": j.get("project") or "",
+            "status": j.get("status"),
+            "progress": round(float(j.get("progress") or 0), 1),
+            "phase": j.get("phase") or "",
+            "pos": 0 if running else i + 1,    # 0 = 正在跑，1 = 下一个
+            "ahead": 0 if running else i,      # 前面还有几个任务
+            "eta_sec": int(round(0 if running else acc)),
+            "est": int(round(float(j.get("est") or 300))),
+        })
+        acc += _job_remaining(j) if running else float(j.get("est") or 300)
+    out = {
+        "items": items,
+        "running": [x for x in items if x["status"] == "running"],
+        "queued": [x for x in items if x["status"] == "queued"],
+        "depth": sum(1 for x in items if x["status"] == "queued"),
+        "wait_sec": int(round(acc)),   # 现在再提交一个任务，大概多久能开始
+        "busy": bool(items),
+        "ts": int(now),
+    }
+    _QSTAT.update(t=now, v=out)
+    return out
+
+
+def me_queue_view(user: str) -> dict:
+    """当前用户的排队视图：我在第几位、前面几个、还要等多久。"""
+    q = queue_stats(fresh=True)
+    mine = [x for x in q["items"] if x["owner"] == user]
+    if not mine:
+        return {"ahead": 0, "pos": 0, "eta_sec": q["wait_sec"], "mine": None,
+                "depth": q["depth"], "wait_sec": q["wait_sec"]}
+    first = mine[0]
+    return {"ahead": first["ahead"], "pos": first["pos"], "eta_sec": first["eta_sec"],
+            "mine": first, "depth": q["depth"], "wait_sec": q["wait_sec"]}
+
+
+def job_view(j: dict, qmap: dict | None = None) -> dict:
+    v = {k: j.get(k) for k in ("id", "kind", "title", "project", "status", "progress",
+                               "phase", "error", "result", "created", "started", "ended",
+                               "elapsed", "est", "prompt_id", "owner")}
+    if j.get("status") in ("queued", "running"):
+        if qmap is None:
+            qmap = {x["id"]: x for x in queue_stats()["items"]}
+        q = qmap.get(j.get("id"))
+        if q:
+            v["pos"] = q["pos"]
+            v["ahead"] = q["ahead"]
+            v["eta_sec"] = q["eta_sec"]
+            if j.get("status") == "queued":
+                v["phase"] = queue_phrase(q)
+    return v
+
+
+def queue_phrase(q: dict) -> str:
+    """给用户看的排队文案：前面还有几个任务、大约等多久。"""
+    ahead = int(q.get("ahead") or 0)
+    eta = int(q.get("eta_sec") or 0)
+    if ahead <= 0:
+        return "下一个就跑"
+    return f"排队第 {int(q.get('pos') or ahead)} 位 · 前方 {ahead} 个任务 · 约 {human_wait(eta)}"
+
+
+def human_wait(sec: float) -> str:
+    sec = max(0, int(sec))
+    if sec < 60:
+        return f"{sec} 秒"
+    if sec < 3600:
+        return f"{sec // 60} 分"
+    return f"{sec // 3600} 小时 {sec % 3600 // 60} 分"
+
+
+def job_patch(jid: str, **kw) -> None:
+    with JLOCK:
+        JOBS.get(jid, {}).update(kw)
+        # 状态/进度变化会让别人前面的位次也变，直接让缓存过期
+        if {"status", "progress", "elapsed", "est"} & set(kw):
+            _QSTAT["v"] = None
+
+
+def job_wait(job: dict, pid: str) -> dict:
+    """等 ComfyUI 出结果，期间持续刷新真实进度。"""
+    t0 = time.time()
+    est = max(60.0, float(job.get("est") or 300))
+    miss = 0
+    while True:
+        if job.get("cancel"):
+            try:
+                comfy.post(CFG, "/interrupt", {})
+            except Exception:
+                pass
+            raise RuntimeError("已取消")
+        try:
+            hist = comfy.get(CFG, f"/history/{pid}", timeout=20)
+            miss = 0
+        except Exception:
+            hist = {}
+            miss += 1
+            if miss >= 15:
+                raise RuntimeError("渲染服务断开，任务状态未知（重启服务后可重跑）")
+        if pid in hist:
+            st = (hist[pid].get("status") or {}).get("status_str")
+            if st == "error":
+                msgs = []
+                for m in (hist[pid].get("status") or {}).get("messages") or []:
+                    if m and m[0] == "execution_error":
+                        msgs.append(str(m[1].get("exception_message"))[:400])
+                raise RuntimeError("渲染报错：" + (" / ".join(msgs) or "见 ComfyUI 日志"))
+            return hist[pid]
+
+        snap = MONITOR.snapshot(pid) if MONITOR else None
+        el = time.time() - t0
+        if snap and snap.get("max"):
+            p = 100.0 * float(snap.get("value") or 0) / float(snap["max"])
+            job_patch(job["id"], progress=min(96, 4 + p * 0.9), phase=f"采样 {snap.get('value')}/{snap['max']}")
+        elif snap and snap.get("phase"):
+            job_patch(job["id"], progress=max(job["progress"], min(96, el / est * 92)),
+                      phase=snap["phase"])
+        else:
+            job_patch(job["id"], progress=min(95, el / est * 90),
+                      phase=f"渲染中 {int(el)}s（估算 {int(est)}s）")
+        job_patch(job["id"], elapsed=round(el, 1))
+        if el > 3600:
+            raise RuntimeError("等待超时（1 小时），任务可能仍占着 GPU，可在产线面板中断")
+        time.sleep(1.5)
+
+
+def run_shot_job(job: dict, kind: str) -> None:
+    """kind: take / repair_window / repair_tail / repair_fresh"""
+    prm = job["params"]
+    pid, sid = job["project"], prm["shot"]
+    p = pload(pid)
+    shot = find_shot(p, sid)
+
+    if not comfy.server_alive(CFG):
+        job_patch(job["id"], phase="启动渲染服务…", progress=2)
+        if not comfy.start_server(CFG, wait=420, quiet=True):
+            raise RuntimeError("ComfyUI 起不来，检查 config.json 的 comfy_root")
+
+    t0 = time.time()
+    dur = float(prm.get("duration") or shot.get("duration") or 5)
+
+    # 原生全能参考优先：角色图、背景图各自作为独立参考图，不再裁剪合成首帧。
+    # 只有修窗口/接力需要精确起点时，才沿用原来的抽帧 + I2V。
+    omni_specs: list[dict] = []
+    omni_uploaded: list[str] = []
+    omni_mode = kind not in ("repair_window", "repair_tail") and prm.get("use_omni_ref", True)
+    if omni_mode:
+        omni_specs = omni_reference_specs(p, shot, prm)
+
+    # 手写的「完整提示词」优先级最高：它含用户改过的风格/锚点文本，
+    # 此时不能再叠加自动注入，否则用户改了等于没改。
+    override = (shot.get("final_prompt") or "").strip()
+    if override and prm.get("use_final_prompt", True):
+        prompt = override
+        if prm.get("fix_note"):
+            prompt = prompt.rstrip() + "\n\n修正要求：" + str(prm["fix_note"]).strip()
+    else:
+        prompt = compose_prompt(shot, prm.get("prompt"), p)
+        if not prompt.strip():
+            raise RuntimeError("提示词为空：先在分镜里写画面/音轨，或直接填提示词")
+        if prm.get("fix_note"):
+            prompt = prompt.rstrip() + "\n\n修正要求：" + str(prm["fix_note"]).strip()
+        if p.get("style") and prm.get("inject_style", True):
+            prompt = f"整体风格：{p['style'].strip()}。\n\n{prompt}"
+        ac = active_character(p)
+        # 全能参考模式身份由参考图锁定，锚点只是文字补充；只有退回 I2V/首帧模式才强制锚点。
+        if not omni_specs and ac and (ac.get("anchor") or "").strip() \
+                and len((ac.get("anchor") or "").strip()) < 30:
+            raise RuntimeError(
+                f"主角「{ac.get('name')}」的外貌锚点不足 30 字，视频会身份放飞。"
+                "先到「角色」页把 anchor 写满 80 字以上再生成。"
+            )
+        ca = character_anchor_text(p)
+        if ca and prm.get("inject_character", True):
+            prompt = f"{ca}\n\n{prompt}"
+
+    # H3 无独立负向通道：把「负向：...」整段剥离，避免反向许愿（写「不要人脸」反而催出人脸）
+    prompt, stripped_neg = strip_negative_block(prompt)
+
+    src_take = None
+    frame_path = None
+    t1 = t2 = 0.0
+    if kind in ("repair_window", "repair_tail"):
+        src_take = next((t for t in shot["takes"] if t["id"] == prm.get("take")), None) \
+            or next((t for t in shot["takes"] if t["id"] == shot.get("active_take")), None)
+        if not src_take:
+            raise RuntimeError("这段镜头还没有可用成片，先整段生成一版")
+        src_file = pdir(pid) / src_take["file"]
+        info = probe(src_file)
+        total = info["dur"]
+        t1 = max(0.0, min(float(prm.get("t1") or 0), total - 0.2))
+        t2 = total if kind == "repair_tail" else max(t1 + 0.3, min(float(prm.get("t2") or total), total))
+        dur = max(0.5, t2 - t1)
+        job_patch(job["id"], phase=f"抽取 {t1:.2f}s 帧作为起点")
+        frame_path = ff_frame(src_file, t1, pdir(pid) / "frames" / f"{sid}_{uid('f', 4)}.png")
+
+    if kind == "repair_fresh":
+        seed = prm.get("seed")
+        if seed is None:
+            seed = random.randint(1, 2 ** 31 - 1)
+
+    seed = prm.get("seed")
+    if seed is None:
+        seed = shot.get("seed")
+    if seed is None:
+        seed = random.randint(1, 2 ** 31 - 1)
+
+    w = int(prm.get("width") or shot.get("width") or p.get("width") or 768)
+    h = int(prm.get("height") or shot.get("height") or p.get("height") or 1344)
+    frames = comfy.snap_frames(dur)
+
+    # 原生全能参考优先（omni_specs 已在提示词组装前算好）：角色图/背景图各自独立送进模型。
+    omni_uploaded: list[str] = []
+
+    if omni_specs:
+        job_patch(job["id"], phase=f"原生全能参考：{len(omni_specs)} 张图", progress=3)
+        bind = omni_binding_text(omni_specs)
+        if override:
+            # 手写完整提示词：原文一字不改，只在其后追加图片绑定段，
+            # 否则模型不知道该把哪张图当身份、哪张当场景。
+            prompt = prompt.rstrip() + "\n\n" + bind
+        else:
+            prompt = bind + "\n\n" + prompt
+        frame_path = None
+        frame_kind = "omni_ref"
+    else:
+        # 首帧智能决策：有人物镜优先角色正面图，纯背景镜用场景图。
+        refs = shot_refs(shot)
+        if frame_path is None:
+            import hashlib as _hl
+            frames_dir = pdir(pid) / "frames"
+            frames_dir.mkdir(parents=True, exist_ok=True)
+            frame_kind = None
+
+            def prep(src: Path, tag: str) -> Path:
+                key = _hl.md5(f"{src}_{src.stat().st_mtime_ns}_{w}x{h}".encode()).hexdigest()[:10]
+                dst = frames_dir / f"{sid}_{tag}_{key}.png"
+                ff(["-i", str(src), "-vf",
+                    f"scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h}",
+                    "-frames:v", "1", "-y", str(dst)])
+                return dst
+
+            def _prep_contain(src: Path, tw: int, th: int, dst: Path) -> Path:
+                """等比缩放整图塞进画布（不裁切），两侧补深色模糊底——避免竖版角色被 crop 掉头。"""
+                with Image.open(src) as im0:
+                    im = im0.convert("RGB")
+                iw, ih = im.size
+                sc = min(tw / iw, th / ih)
+                nw, nh = max(1, int(iw * sc)), max(1, int(ih * sc))
+                im = im.resize((nw, nh), Image.LANCZOS)
+                canvas = Image.new("RGB", (tw, th), (24, 26, 30))
+                bg = im.resize((tw, th), Image.LANCZOS).filter(ImageFilter.GaussianBlur(18))
+                canvas.paste(bg, (0, 0))
+                canvas.paste(im, ((tw - nw) // 2, (th - nh) // 2))
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                canvas.save(dst)
+                return dst
+
+            # ① 人物镜：token 点名的角色优先（仅全能参考不可用时才做裁剪合成兜底）
+            ch = None
+            cands = [c for c in (p.get("characters") or []) if (c.get("name") or "").strip() in refs["characters"]]
+            if cands:
+                ch = cands[0]
+                img = character_image_for_shot(p, shot, ch)
+                if img:
+                    src = img
+                    bg_rel, _ = find_background_image(p, shot)
+                    bg_path = pdir(pid) / bg_rel if bg_rel and (pdir(pid) / bg_rel).is_file() else None
+                    composed = False
+                    if bg_path and prm.get("compose_scene", True):
+                        try:
+                            job_patch(job["id"], phase="合成角色+场景首帧…", progress=3)
+                            key = _hl.md5(f"{src}_{bg_path}_{src.stat().st_mtime_ns}_{bg_path.stat().st_mtime_ns}_{w}x{h}".encode()).hexdigest()[:10]
+                            dst = frames_dir / f"{sid}_scene_{key}.png"
+                            compose_scene_frame(src, bg_path, dst, w, h)
+                            frame_path = dst
+                            frame_kind = "composed"
+                            composed = True
+                            job_patch(job["id"], phase="首帧=角色+场景合成图", progress=3)
+                        except Exception as e:
+                            job_patch(job["id"], phase=f"合成失败，退回角色图：{str(e)[:40]}", progress=3)
+                    if not composed:
+                        key = _hl.md5(f"{src}_{src.stat().st_mtime_ns}".encode()).hexdigest()[:8]
+                        front = frames_dir / f"{sid}_front_{key}.png"
+                        use, cropped = extract_single_character(src, front)
+                        job_patch(job["id"], phase="用角色图作首帧" + ("（多视图已自动裁正面）" if cropped else ""), progress=3)
+                        frame_path = _prep_contain(use, w, h, frames_dir / f"{sid}_char_{key}.png")
+                        frame_kind = "char"
+
+            # ② 纯背景镜
+            if frame_path is None:
+                bg_rel, bg_obj = find_background_image(p, shot)
+                if bg_rel and (pdir(pid) / bg_rel).is_file() and prm.get("use_background_frame", True):
+                    job_patch(job["id"], phase="用背景图作首帧", progress=3)
+                    frame_path = prep(pdir(pid) / bg_rel, "bg")
+                    frame_kind = "bg"
+
+            # ③ 兜底：显式首帧
+            if frame_path is None and prm.get("use_first_frame", True):
+                ff_ref = (shot.get("first_frame") or "").strip()
+                if ff_ref and (pdir(pid) / ff_ref).is_file():
+                    job_patch(job["id"], phase="用手动指定的首帧", progress=3)
+                    frame_path = prep(pdir(pid) / ff_ref, "manual")
+                    frame_kind = "manual"
+
+            if frame_path is not None:
+                job_patch(job["id"], phase=f"首帧就绪（{frame_kind}）", progress=4)
+        else:
+            frame_kind = None  # repair 抽帧 / 接力，调用方已决定
+
+        if frame_kind == "composed":
+            prompt = ("首帧是把指定角色放进指定场景的合成图，两者都要严格延续："
+                      "角色的脸、发型发色、耳机面饰、斗篷配色、体型与首帧完全一致，不要换人换装；"
+                      "场景的地点、光线方向、色调与首帧一致。\n\n" + prompt)
+        elif frame_kind == "char":
+            prompt = ("画面中的角色必须与首帧完全一致：同一张脸、同一发型、同一套服装、同一体型，"
+                      "不要换人、不要换装、不要改变配色。\n\n" + prompt)
+        elif frame_kind == "bg":
+            prompt = ("画面环境必须与首帧完全一致：同一地点、同一布局、同一光线方向、同一色调，"
+                      "不要替换场景、不要添加首帧里没有的建筑或道具。\n\n" + prompt)
+
+    if omni_specs:
+        wf = wf_load("h3_omni_ref.json")
+        cond_cls = "MiniMaxH3ReferenceToVideo"
+        wf_set(wf, cond_cls, "ref_image_size", prm.get("ref_image_size") or "match")
+    else:
+        wf = wf_load("h3_i2v.json" if frame_path else "h3_t2v.json")
+        cond_cls = "MiniMaxH3ImageToVideo"
+    wf_set(wf, cond_cls, "prompt", prompt)
+    wf_set(wf, cond_cls, "width", w)
+    wf_set(wf, cond_cls, "height", h)
+    wf_set(wf, cond_cls, "length", frames)
+    wf_set(wf, "RandomNoise", "noise_seed", int(seed))
+    wf_set(wf, "BasicScheduler", "steps", int(prm.get("steps") or 8))
+    # LoRA：none/空 = 摘掉 LoRA 直连主模型；指定名字 = 现场插节点并改道
+    lora_pick = (prm.get("lora") or "").strip()
+    if lora_pick and lora_pick not in ("none", "off", "no"):
+        wf_apply_lora(wf, lora_pick, float(prm.get("lora_strength") or 1.0),
+                      bool(prm.get("low_vram")))
+    elif lora_pick in ("none", "off", "no"):
+        # 「默认」= 不动工作流自带设置：全能参考走 Remix 主模型，
+        # I2V/接力自带 8 步 Turbo LoRA（那步是主模型跑得动的必要条件，摘了反而崩）
+        pass
+    elif prm.get("lora_strength"):
+        wf_set(wf, "MiniMaxH3TurboLoRA", "strength", float(prm["lora_strength"]))
+    if prm.get("low_vram"):
+        wf_set(wf, "MiniMaxH3TurboLoRA", "low_vram", True)
+    take_id = uid("t", 6)
+    wf_set(wf, "SaveVideo", "filename_prefix", f"studio/{pid}/{sid}_{take_id}")
+
+    if omni_specs:
+        job_patch(job["id"], phase="上传全能参考图", progress=4)
+        for spec in omni_specs:
+            omni_uploaded.append(comfy_upload(spec["path"]))
+        attach_omni_refs(wf, omni_uploaded)
+    elif frame_path:
+        job_patch(job["id"], phase="上传首帧", progress=4)
+        ref = comfy_upload(Path(frame_path))
+        wf_set(wf, "LoadImage", "image", ref)
+
+    # 耗时估算：24GB 卡 768x1344 5s ≈ 4min；全能参考多图编码更慢，加一点余量
+    px = (w * h) / float(768 * 1344)
+    base = 95 if omni_specs else 60
+    scale = 230 if omni_specs else 190
+    est = base + scale * px * max(0.4, dur / 5.0)
+    job_patch(job["id"], est=est, phase="提交工作流", progress=6)
+
+    prompt_id = comfy_submit(wf)
+    job_patch(job["id"], prompt_id=prompt_id, phase="渲染中")
+    hist = job_wait(job, prompt_id)
+
+    files = [f for f in comfy.collect_outputs(hist) if str(f.get("filename", "")).lower().endswith((".mp4", ".webm", ".mov"))]
+    if not files:
+        raise RuntimeError("工作流没有输出视频（检查 SaveVideo 节点）")
+    job_patch(job["id"], phase="回传成片", progress=97)
+    got = comfy_fetch(files[:1], pdir(pid) / "takes", f"{sid}_{take_id}")
+
+    take_file = got[0]
+    note = prm.get("note") or {"take": "整段生成", "repair_fresh": "换种子重跑",
+                               "repair_window": f"窗口 {t1:.2f}-{t2:.2f}s 重绘",
+                               "repair_tail": f"从 {t1:.2f}s 接力重绘"}.get(kind, kind)
+
+    if kind in ("repair_window", "repair_tail"):
+        job_patch(job["id"], phase="拼接：窗口外保留原片", progress=98)
+        merged = pdir(pid) / "takes" / f"{sid}_{take_id}_merged.mp4"
+        info = ff_splice_window(pdir(pid) / src_take["file"], take_file, merged,
+                                t1, t2, keep_audio=bool(prm.get("keep_audio")))
+        take_file.unlink(missing_ok=True)
+        take_file = merged.replace(pdir(pid) / "takes" / f"{sid}_{take_id}.mp4")
+        note += "（原声保留）" if prm.get("keep_audio") else "（音画同换）"
+
+    pinfo = probe(take_file)
+    # 二采：重采样到 1080 / 1440 短边。失败就保留原生，不耽误出片。
+    up_target = None
+    q_pick = (prm.get("quality") or "native").strip()
+    for q in QUALITY_OPTIONS:
+        if q["id"] == q_pick and q["upscale"]:
+            up_target = int(q["upscale"])
+    if up_target and max(pinfo["w"], pinfo["h"]) < up_target * 1.15:
+        try:
+            job_patch(job["id"], phase=f"二采 {up_target}p 重采样…", progress=99)
+            take_file = resample_take(take_file, up_target)
+            pinfo = probe(take_file)
+        except Exception as e:
+            job_patch(job["id"], phase=f"二采失败，保留原生：{str(e)[:40]}", progress=99)
+            up_target = None
+
+    rec = {"id": take_id, "file": f"takes/{take_file.name}", "created": now_s(),
+           "seed": int(seed), "prompt": prompt, "dur": pinfo["dur"],
+           "w": pinfo["w"], "h": pinfo["h"], "kind": kind, "note": note,
+           "prompt_id": prompt_id, "elapsed": round(time.time() - t0, 1),
+           "quality": f"{up_target}p" if up_target else "native",
+           "lora": lora_pick or None,
+           "first_frame": str(Path(frame_path).relative_to(pdir(pid))).replace("\\", "/") if frame_path else None,
+           "frame_kind": frame_kind, "neg_stripped": stripped_neg or None,
+           "omni_refs": omni_ref_records(pid, omni_specs) if omni_specs else None}
+    # 顺手把封面抽好，前端列表直接吃静态图
+    post = take_poster(pid, rec)
+    if post:
+        rec["poster"] = f"/media/{pid}/takes/{post.name}"
+
+    p = pload(pid)
+    shot = find_shot(p, sid)
+    shot["takes"].append(rec)
+    # 新生成的 take 只进候选列表，不自动「采用」：采用必须由用户在修片页显式确认。
+    # 仅在「这镜从未有过任何已采用版本」时兜底采用第一条，保证成片页不会全空；
+    # 已有采用版本时，新 take 保留为候选，绝不覆盖用户已定稿的版本。
+    if not shot.get("active_take"):
+        shot["active_take"] = rec["id"]
+    shot["status"] = "ready"
+    shot["seed"] = int(seed)
+    if kind in ("repair_window", "repair_tail") and src_take:
+        shot["note"] = f"在 {src_take['id']} 上做了{note}"
+    psave(p)
+    job_patch(job["id"], result={"take": rec, "shot": sid}, progress=100, phase="完成")
+
+
+def run_still_job(job: dict) -> None:
+    prm = job["params"]
+    pid, cid = job["project"], prm["character"]
+    p = pload(pid)
+    ch = next((c for c in p.get("characters") or [] if c["id"] == cid), None)
+    if not ch:
+        raise RuntimeError("角色不存在")
+
+    if not comfy.server_alive(CFG):
+        job_patch(job["id"], phase="启动渲染服务…", progress=2)
+        comfy.start_server(CFG, wait=420, quiet=True)
+
+    desc = prm.get("prompt") or ch.get("anchor") or ch.get("name")
+    prompt = f"{desc}\n\n统一风格：{(p.get('style') or '电影感写实').strip()}。正面全身定妆照，纯色背景，均匀柔光，无字幕无文字。"
+    seed = int(prm.get("seed") or random.randint(1, 2 ** 31 - 1))
+    w, h = ASPECTS.get(p.get("aspect", "9:16"), (768, 1344))
+    # H3 文生图内容恒为 3:2，出图后按项目比例裁切更稳
+    wf = wf_load("h3_t2i.json")
+    wf_set(wf, "CLIPTextEncode", "text", prompt)
+    wf_set(wf, "EmptyLatentImage", "width", 1344)
+    wf_set(wf, "EmptyLatentImage", "height", 896)
+    wf_set(wf, "RandomNoise", "noise_seed", seed)
+    wf_set(wf, "SaveImage", "filename_prefix", f"studio/{pid}/still_{cid}")
+    job_patch(job["id"], phase="提交工作流", progress=8, est=200)
+    prompt_id = comfy_submit(wf)
+    job_patch(job["id"], prompt_id=prompt_id)
+    hist = job_wait(job, prompt_id)
+    files = [f for f in comfy.collect_outputs(hist) if str(f.get("filename", "")).lower().endswith((".png", ".jpg", ".jpeg", ".webp"))]
+    if not files:
+        raise RuntimeError("没有输出图片")
+    job_patch(job["id"], phase="回传定妆图", progress=96)
+    got = comfy_fetch(files[:1], pdir(pid) / "stills", f"{cid}_{uid('st', 4)}")
+    rel = str(got[0].relative_to(pdir(pid))).replace("\\", "/")
+    p = pload(pid)
+    for c in p["characters"]:
+        if c["id"] == cid:
+            c["still"] = rel
+            c["still_prompt"] = prompt
+            c["seed"] = seed
+            st = ensure_char_state(c, rel, "AI 定妆")
+            c["state"] = st["id"]
+    psave(p)
+    job_patch(job["id"], result={"still": rel, "character": cid}, progress=100, phase="完成")
+
+
+KEYFRAME_NEG = ("text, watermark, caption, subtitle, ugly, deformed, extra limbs, "
+                "changed character, different outfit, different face, blurry, low quality")
+
+
+def run_keyframe_job(job: dict) -> None:
+    """用角色参考图 + 镜头提示词生成一张关键帧（qwen_img2img 保留角色身份），
+    写回 shot.first_frame，后续 i2v 就用这张图当首帧，保证角色一致。"""
+    prm = job["params"]
+    pid, sid = job["project"], prm["shot"]
+    p = pload(pid)
+    shot = find_shot(p, sid)
+    cid = prm.get("character")
+    ch = next((c for c in p.get("characters") or [] if c["id"] == cid), None) or active_character(p)
+    if not ch:
+        raise RuntimeError("项目还没有角色：先到「角色」面板添加并上传一张定妆图")
+    anchor = require_strong_anchor(p, ch)
+    state_id = prm.get("state") or ch.get("state")
+    st = next((s for s in (ch.get("states") or []) if s["id"] == state_id), None)
+    img_rel = (st and st.get("file")) or ch.get("still")
+    if not img_rel:
+        raise RuntimeError(f"角色「{ch.get('name')}」还没有参考图，先上传定妆图或生成一张")
+
+    # 背景图：与角色一起参与关键帧合成，消除"角色/背景脱节"
+    bg_rel, bg_obj = find_background_image(p, shot)
+    if prm.get("use_background", True) and bg_rel:
+        job_patch(job["id"], phase="找到背景参考图", progress=3)
+
+    if not comfy.server_alive(CFG):
+        job_patch(job["id"], phase="启动渲染服务…", progress=2)
+        comfy.start_server(CFG, wait=420, quiet=True)
+
+    t0 = time.time()
+    w, h = ASPECTS.get(p.get("aspect", "9:16"), (768, 1344))
+    ref_src = pdir(pid) / img_rel
+    if not ref_src.is_file():
+        raise RuntimeError("角色参考图文件缺失：" + str(ref_src))
+    resized = pdir(pid) / "frames" / f"kf_{sid}_{uid('f', 4)}.png"
+    job_patch(job["id"], phase="准备角色参考图", progress=4)
+    ff(["-i", ref_src, "-vf",
+        f"scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h}",
+        "-frames:v", "1", "-q:v", "2", resized])
+
+    job_patch(job["id"], phase="上传参考图", progress=6)
+    ref = comfy_upload(resized)
+    wf = wf_load("qwen_img2img.json")
+    wf_set(wf, "LoadImage", "image", ref)
+
+    base = compose_prompt(shot, prm.get("prompt"), p)
+    prompt = build_keyframe_prompt(p, shot, ch, anchor, w, h, bool(bg_rel and prm.get("use_background", True)))
+    if bg_obj and (bg_obj.get("desc") or "").strip():
+        prompt += f"\n【背景档案】{bg_obj['desc'].strip()}"
+    # 只改 KSampler 的正向文本，保留负向（含“别换脸/别换装”）
+    pos_id = neg_id = None
+    for v in wf.values():
+        if isinstance(v, dict) and v.get("class_type") == "KSampler":
+            pos_id = v["inputs"]["positive"][0]
+            neg_id = v["inputs"]["negative"][0]
+            break
+    if pos_id:
+        wf[pos_id]["inputs"]["text"] = prompt
+    if neg_id and not (wf[neg_id].get("inputs") or {}).get("text"):
+        wf[neg_id]["inputs"]["text"] = KEYFRAME_NEG
+
+    seed = int(prm.get("seed") or shot.get("seed") or random.randint(1, 2 ** 31 - 1))
+    wf_set(wf, "KSampler", "seed", seed)
+    # denoise 默认 0.38：低于 0.35 出不了新姿态，高于 0.5 会重绘掉身份
+    wf_set(wf, "KSampler", "denoise", float(prm.get("denoise") or 0.38))
+    wf_set(wf, "KSampler", "steps", int(prm.get("steps") or 20))
+    wf_set(wf, "SaveImage", "filename_prefix", f"studio/{pid}/keyframe_{sid}")
+    job_patch(job["id"], phase="提交工作流", progress=8, est=180)
+
+    prompt_id = comfy_submit(wf)
+    job_patch(job["id"], prompt_id=prompt_id)
+    hist = job_wait(job, prompt_id)
+    files = [f for f in comfy.collect_outputs(hist)
+             if str(f.get("filename", "")).lower().endswith((".png", ".jpg", ".jpeg", ".webp"))]
+    if not files:
+        raise RuntimeError("工作流没有输出图片（检查 qwen_img2img 模型是否已下载）")
+    job_patch(job["id"], phase="回传关键帧", progress=96)
+    got = comfy_fetch(files[:1], pdir(pid) / "frames", f"{sid}_keyframe_{uid('k', 4)}")
+    rel = str(got[0].relative_to(pdir(pid))).replace("\\", "/")
+
+    p = pload(pid)
+    shot = find_shot(p, sid)
+    shot["first_frame"] = rel
+    shot.setdefault("keyframe", {})
+    shot["keyframe"].update({"file": rel, "character": ch["id"], "state": state_id,
+                             "prompt": prompt, "seed": seed, "background": bg_rel,
+                             "anchor": anchor, "created": now_s()})
+    psave(p)
+    job_patch(job["id"], result={"first_frame": rel, "shot": sid}, progress=100, phase="完成")
+
+
+def run_final_job(job: dict) -> None:
+    pid = job["project"]
+    p = pload(pid)
+    picks = []
+    missing = []
+    for s in p["shots"]:
+        t = next((x for x in s["takes"] if x["id"] == s.get("active_take")), None)
+        if t:
+            picks.append((s, t))
+        elif s.get("takes"):
+            picks.append((s, s["takes"][-1]))
+        else:
+            missing.append(s["title"])
+    if not picks:
+        raise RuntimeError("还没有任何成片，先跑几个镜头")
+    job_patch(job["id"], phase=f"拼接 {len(picks)} 段", progress=10, est=60)
+    out = pdir(pid) / "final.mp4"
+    res = ff_concat([pdir(pid) / t["file"] for _, t in picks], out)
+    p = pload(pid)
+    p["final"] = {"file": "final.mp4", "dur": res["dur"], "created": now_s(),
+                  "shots": [s["id"] for s, _ in picks], "missing": missing,
+                  "reencoded": res["reencoded"]}
+    psave(p)
+    job_patch(job["id"], result={"final": p["final"]}, progress=100, phase="完成")
+
+
+def worker_loop() -> None:
+    while True:
+        jid = JQ.get()
+        j = JOBS.get(jid)
+        if not j or j.get("status") != "queued":
+            continue
+        job_patch(jid, status="running", started=now_s(), progress=1, phase="准备中")
+        t0 = time.time()
+        try:
+            if j["kind"] == "still":
+                run_still_job(j)
+            elif j["kind"] == "keyframe":
+                run_keyframe_job(j)
+            elif j["kind"] == "final":
+                run_final_job(j)
+            else:
+                run_shot_job(j, j["kind"])
+            job_patch(jid, status="done", elapsed=round(time.time() - t0, 1))
+            job_patch(jid, phase=j.get("phase") if j.get("phase") == "完成" else "完成")
+        except Exception as e:
+            job_patch(jid, status="error", error=str(e)[:1500], phase="失败",
+                      elapsed=round(time.time() - t0, 1))
+            if os.environ.get("STUDIO_DEBUG"):
+                traceback.print_exc()
+        finally:
+            job_patch(jid, ended=now_s())
+
+
+# --------------------------------------------------------------- 安全路径
+def safe_child(root: Path, rel: str) -> Path:
+    target = (root / rel).resolve()
+    root_r = root.resolve()
+    if not str(target).startswith(str(root_r)):
+        raise PermissionError("越界路径")
+    return target
+
+
+# ------------------------------------------------------------- 公共资产库
+VIDEO_EXT = {".mp4", ".webm", ".mov", ".mkv", ".m4v", ".avi"}
+IMAGE_EXT = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".avif"}
+AUDIO_EXT = {".mp3", ".wav", ".m4a", ".aac", ".flac", ".ogg"}
+LIB_META: dict[str, dict] = {}
+LIB_LOCK = threading.RLock()
+
+
+def clean_name(name: str, fallback: str = "") -> str:
+    name = re.sub(r"[^\w\-.]+", "_", (name or "").strip()).strip("._")
+    return name or fallback
+
+
+def file_sha1(path: Path) -> str:
+    h = hashlib.sha1()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def reuse_or_copy(src: Path, dest_dir: Path, prefix: str = "u") -> Path:
+    """目标目录已有同内容文件时直接复用，避免重复拖拽堆出副本。"""
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    size = src.stat().st_size
+    digest = None
+    for f in dest_dir.iterdir():
+        if not f.is_file() or f.stat().st_size != size:
+            continue
+        if digest is None:
+            digest = file_sha1(src)
+        if file_sha1(f) == digest:
+            return f
+    dest = dest_dir / f"{uid(prefix, 5)}_{clean_name(src.name, 'asset')}"
+    shutil.copy2(src, dest)
+    return dest
+
+
+def ensure_char_state(ch, file: str, name: str = "") -> dict:
+    """角色状态图：同一角色可挂多张，按文件去重，返回对应状态记录。"""
+    states = ch.setdefault("states", [])
+    st = next((s for s in states if s.get("file") == file), None)
+    if not st:
+        st = {"id": uid("s", 5), "name": name or f"状态 {len(states) + 1}",
+              "file": file, "created": now_s()}
+        states.append(st)
+    return st
+
+
+def lib_kind(path: Path) -> str:
+    ext = path.suffix.lower()
+    if ext in VIDEO_EXT:
+        return "video"
+    if ext in IMAGE_EXT:
+        return "image"
+    if ext in AUDIO_EXT:
+        return "audio"
+    return "other"
+
+
+def lib_categories(root: Path | None = None) -> list[str]:
+    root = root or LIBRARY
+    if not root.is_dir():
+        return []
+    return [d.name for d in sorted(root.iterdir())
+            if d.is_dir() and not d.name.startswith(".")]
+
+
+def lib_rel(path: Path, root: Path | None = None) -> str:
+    return str(path.relative_to(root or LIBRARY)).replace("\\", "/")
+
+
+def lib_url(rel: str, scope: str = "public") -> str:
+    base = "/asset/" if scope == "public" else "/uasset/"
+    return base + comfy.urllib.parse.quote(rel)
+
+
+def lib_meta(path: Path) -> dict:
+    """按 (大小, mtime) 缓存 ffprobe 结果，避免每次刷列表都解码整段视频。"""
+    st = path.stat()
+    key = str(path)
+    sig = (st.st_size, st.st_mtime_ns)
+    with LIB_LOCK:
+        cached = LIB_META.get(key)
+    if cached and cached.get("sig") == sig:
+        return cached["meta"]
+    kind = lib_kind(path)
+    meta = {"kind": kind, "dur": 0, "w": 0, "h": 0}
+    if kind in ("video", "audio"):
+        try:
+            info = probe(path)
+            meta.update({"dur": info["dur"], "w": info["w"], "h": info["h"]})
+        except Exception:
+            pass
+    with LIB_LOCK:
+        LIB_META[key] = {"sig": sig, "meta": meta}
+    return meta
+
+
+def lib_scan(cat: str = "", q: str = "", typ: str = "",
+             root: Path | None = None, scope: str = "public") -> list[dict]:
+    root = root or LIBRARY
+    cat = (cat or "").strip()
+    base = safe_child(root, cat) if cat else root
+    if not base.is_dir():
+        return []
+    ql = (q or "").strip().lower()
+    out = []
+    for f in sorted(base.rglob("*")):
+        if not f.is_file() or f.name.startswith("."):
+            continue
+        kind = lib_kind(f)
+        if typ and kind != typ:
+            continue
+        if ql and ql not in f.name.lower():
+            continue
+        try:
+            st = f.stat()
+        except OSError:
+            continue
+        rel = lib_rel(f, root)
+        first = rel.split("/")[0] if "/" in rel else ""
+        meta = lib_meta(f)
+        url = lib_url(rel, scope)
+        if kind == "image":
+            poster = url
+        elif kind == "video":
+            poster = (f"/api/assetposter?scope={scope}&rel="
+                      f"{comfy.urllib.parse.quote(rel)}&v={int(st.st_mtime)}")
+        else:
+            poster = ""
+        out.append({
+            "rel": rel, "name": f.name, "cat": first, "type": kind,
+            "size": st.st_size, "mtime": int(st.st_mtime),
+            "url": url, "poster": poster, "scope": scope,
+            "dur": meta.get("dur", 0), "w": meta.get("w", 0), "h": meta.get("h", 0),
+        })
+    out.sort(key=lambda x: x["mtime"], reverse=True)
+    return out
+
+
+def lib_copy(src: Path, cat: str, name: str = "",
+             root: Path | None = None) -> Path:
+    root = root or LIBRARY
+    dest_dir = safe_child(root, cat) if cat else root
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    dest = dest_dir / clean_name(name or src.name, src.name)
+    if dest.exists():
+        dest = dest_dir / f"{dest.stem}_{uid('', 4)}{dest.suffix}"
+    shutil.copy2(src, dest)
+    return dest
+
+
+# ------------------------------------------------- 公共库提交审核队列
+def pending_new(src: Path, user: str, cat: str, name: str = "") -> dict:
+    qid = uid("q", 6)
+    d = PENDING / qid
+    d.mkdir(parents=True, exist_ok=True)
+    dest = d / clean_name(name or src.name, src.name)
+    shutil.copy2(src, dest)
+    meta = {"id": qid, "user": user, "cat": (cat or "").strip(), "name": dest.name,
+            "type": lib_kind(dest), "size": dest.stat().st_size, "created": now_s()}
+    jsave(d / "meta.json", meta)
+    return meta
+
+
+def pending_scan() -> list[dict]:
+    out = []
+    if not PENDING.is_dir():
+        return out
+    for d in sorted(PENDING.iterdir()):
+        if not d.is_dir() or d.name.startswith("."):
+            continue
+        m = jload(d / "meta.json")
+        if not m:
+            continue
+        f = d / (m.get("name") or "")
+        if not f.is_file():
+            continue
+        m["url"] = f"/pending/{d.name}/{comfy.urllib.parse.quote(f.name)}"
+        out.append(m)
+    out.sort(key=lambda x: x.get("created") or "", reverse=True)
+    return out
+
+
+def pending_drop(qid: str) -> None:
+    d = safe_child(PENDING, qid)
+    if d.is_dir():
+        shutil.rmtree(d, ignore_errors=True)
+
+
+# 内置示例工程从开源版移除：示例原素材属于第三方作品，本仓库不再分发。
+# 需要的同学自己建一个项目，按 docs/usage.md 走一遍六步流水线即可。
+
+
+# ------------------------------------------------------------------ HTTP 层
+# ------------------------------------------------------------- 外置 API 工具
+# 给脚本 / AI 直接调用的薄接口：一个 recipe 就能从「素材 + 提示词」跑到成片。
+# 认证：请求头 X-API-Key（或 ?key=），与网页登录共用同一套账号与配额。
+
+EXT_MAX_UPLOAD = 300 * 1024 * 1024
+
+
+def b64_bytes(raw) -> bytes:
+    """接受裸 base64 或 data:image/png;base64,... 两种写法。"""
+    s = str(raw or "").strip()
+    if not s:
+        raise ValueError("空素材")
+    if s.startswith("data:"):
+        s = s.split(",", 1)[-1]
+    s = "".join(s.split())
+    return base64.b64decode(s + "=" * (-len(s) % 4))
+
+
+def ext_save_bytes(pid: str, name: str, data: bytes) -> str:
+    if len(data) > EXT_MAX_UPLOAD:
+        raise ValueError("单个素材不能超过 300MB")
+    d = pdir(pid) / "uploads"
+    d.mkdir(parents=True, exist_ok=True)
+    fn = clean_name(name or "asset.png", "asset.png")
+    if "." not in fn:
+        fn += ".png"
+    dest = d / f"{uid('x', 5)}_{fn}"
+    dest.write_bytes(data)
+    return str(dest.relative_to(pdir(pid))).replace("\\", "/")
+
+
+def ext_asset_rel(pid: str, ref: str, asset_map: dict) -> str:
+    """素材引用：可以写上传时的别名，也可以直接写项目内相对路径。"""
+    ref = (ref or "").strip()
+    if not ref:
+        return ""
+    if ref in asset_map:
+        return asset_map[ref]
+    if ref.startswith("/media/"):
+        ref = ref[len("/media/"):].split("/", 1)[-1]
+    return ref.lstrip("/")
+
+
+def ext_add_character(p: dict, item: dict, asset_map: dict) -> dict:
+    c = {"id": uid("c", 5), "name": (item.get("name") or "角色").strip(),
+         "anchor": (item.get("anchor") or "").strip(), "still": None,
+         "states": [], "state": None}
+    files = [ext_asset_rel(p["id"], x, asset_map) for x in (item.get("images") or [])]
+    files = [f for f in files if f]
+    for i, rel in enumerate(files):
+        st = ensure_char_state(c, rel, (item.get("state_name") or "") if i == 0 else "")
+        if i == 0:
+            c["still"] = st["file"]
+            c["state"] = st["id"]
+    p.setdefault("characters", []).append(c)
+    if not p.get("active_character"):
+        p["active_character"] = c["id"]
+    return c
+
+
+def ext_add_shot(p: dict, item: dict, asset_map: dict) -> dict:
+    data = {}
+    for k in ("title", "scene", "timeline", "audio", "prompt", "duration", "seed"):
+        if item.get(k) is not None:
+            data[k] = item[k]
+    # 兼容中文键
+    if not data.get("scene") and isinstance(item.get("画面"), str):
+        data["scene"] = item["画面"]
+    if not data.get("timeline") and isinstance(item.get("时间线"), str):
+        data["timeline"] = item["时间线"]
+    if not data.get("audio") and isinstance(item.get("音轨"), str):
+        data["audio"] = item["音轨"]
+    toks = []
+    for nm in (item.get("characters") or []):
+        nm = str(nm).strip()
+        if nm:
+            toks.append(f"@角色：{nm}|")
+    for nm in (item.get("backgrounds") or []):
+        nm = str(nm).strip()
+        if nm:
+            toks.append(f"@背景：{nm}|")
+    scene = data.get("scene") or ""
+    toks = [t for t in toks if t not in scene]
+    if toks:
+        data["scene"] = (scene.rstrip() + "\n" + " ".join(toks)).strip()
+    ff = ext_asset_rel(p["id"], item.get("first_frame") or "", asset_map)
+    if ff:
+        data["first_frame"] = ff
+    s = new_shot(p, data)
+    if item.get("note"):
+        s["note"] = str(item["note"])[:300]
+    return s
+
+
+def wait_jobs(ids: list[str], timeout: float = 3600, poll: float = 1.5) -> tuple[list[dict], bool]:
+    """等一批任务跑完；返回 (任务快照, 是否超时)。"""
+    t0 = time.time()
+    ids = list(ids)
+    while True:
+        qmap = {x["id"]: x for x in queue_stats(fresh=True)["items"]}
+        with JLOCK:
+            views = [job_view(JOBS[i], qmap) for i in ids if i in JOBS]
+        if len(views) == len(ids) and all(v["status"] in ("done", "error") for v in views):
+            return views, False
+        if time.time() - t0 > timeout:
+            return views, True
+        time.sleep(poll)
+
+
+def project_ext_view(p: dict) -> dict:
+    pid = p["id"]
+    shots = []
+    for s in p.get("shots") or []:
+        t = next((x for x in s.get("takes") or [] if x["id"] == s.get("active_take")), None)
+        if not t and s.get("takes"):
+            t = s["takes"][-1]
+        shots.append({
+            "id": s["id"], "title": s.get("title"), "duration": s.get("duration"),
+            "scene": s.get("scene") or "", "prompt": s.get("prompt") or "",
+            "first_frame": s.get("first_frame"),
+            "active_take": (t or {}).get("id"),
+            "dur": (t or {}).get("dur"),
+            "video": f"/media/{pid}/{(t or {}).get('file')}" if t else None,
+            "takes": len(s.get("takes") or []),
+        })
+    return {
+        "id": pid, "name": p.get("name"), "owner": p.get("owner") or "",
+        "aspect": p.get("aspect"), "width": p.get("width"), "height": p.get("height"),
+        "style": p.get("style") or "", "logline": p.get("logline") or "",
+        "created": p.get("created"), "shots": shots,
+        "characters": [{
+            "id": c["id"], "name": c.get("name"), "anchor": c.get("anchor") or "",
+            "still": c.get("still"),
+            "url": f"/media/{pid}/{c['still']}" if c.get("still") else None,
+            "states": len(c.get("states") or []),
+        } for c in (p.get("characters") or [])],
+        "final": ({"url": f"/media/{pid}/{p['final'].get('file')}",
+                   "dur": p["final"].get("dur"), "created": p["final"].get("created")}
+                  if p.get("final") else None),
+    }
+
+
+def ext_gen_params(body: dict) -> dict:
+    out = {}
+    for k in ("quality", "lora", "lora_strength", "steps", "seed", "duration",
+              "use_omni_ref", "prompt", "fix_note"):
+        if body.get(k) is not None:
+            out[k] = body[k]
+    return out
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "H3Studio/1.0"
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt, *args):  # 静音访问日志，避免刷屏
+        if os.environ.get("STUDIO_DEBUG"):
+            sys.stderr.write("%s - %s\n" % (self.address_string(), fmt % args))
+
+    # ---- 基础输出
+    def _cors(self):
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, X-API-Key")
+        self.send_header("Access-Control-Allow-Methods", "GET,POST,PATCH,DELETE,OPTIONS")
+
+    def json_out(self, obj, code=200, cookies=None):
+        body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        for c in cookies or []:
+            self.send_header("Set-Cookie", c)
+        self._cors()
+        self.end_headers()
+        self.wfile.write(body)
+
+    def err(self, msg, code=400):
+        self.json_out({"ok": False, "error": str(msg)}, code)
+
+    def body_json(self) -> dict:
+        n = int(self.headers.get("Content-Length") or 0)
+        if not n:
+            return {}
+        try:
+            return json.loads(self.rfile.read(n).decode("utf-8"))
+        except Exception:
+            return {}
+
+    def send_bytes(self, data: bytes, ctype: str, code=200, cache="no-store"):
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", cache)
+        self._cors()
+        self.end_headers()
+        self.wfile.write(data)
+
+    def send_file(self, path: Path, cache="no-cache"):
+        if not path.is_file():
+            return self.err("文件不存在", 404)
+        size = path.stat().st_size
+        ctype = {
+            ".mp4": "video/mp4", ".webm": "video/webm", ".mov": "video/quicktime",
+            ".mkv": "video/x-matroska", ".m4v": "video/mp4",
+            ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+            ".webp": "image/webp", ".gif": "image/gif", ".bmp": "image/bmp",
+            ".avif": "image/avif",
+            ".mp3": "audio/mpeg", ".wav": "audio/wav", ".m4a": "audio/mp4",
+            ".aac": "audio/aac", ".flac": "audio/flac", ".ogg": "audio/ogg",
+            ".html": "text/html; charset=utf-8",
+            ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8",
+            ".svg": "image/svg+xml", ".ico": "image/x-icon",
+        }.get(path.suffix.lower(), "application/octet-stream")
+
+        rng = self.headers.get("Range")
+        start, end = 0, size - 1
+        partial = False
+        if rng:
+            m = re.match(r"bytes=(\d*)-(\d*)", rng)
+            if m:
+                if m.group(1):
+                    start = int(m.group(1))
+                if m.group(2):
+                    end = min(int(m.group(2)), size - 1)
+                if not m.group(1) and m.group(2):
+                    start = max(0, size - int(m.group(2)))
+                partial = True
+        if start > end:
+            start = 0
+        length = end - start + 1
+
+        self.send_response(206 if partial else 200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Length", str(length))
+        if partial:
+            self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+        self.send_header("Cache-Control", cache)
+        self._cors()
+        self.end_headers()
+        with open(path, "rb") as f:
+            f.seek(start)
+            left = length
+            try:
+                while left > 0:
+                    chunk = f.read(min(1 << 20, left))
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    left -= len(chunk)
+            except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError):
+                # 手机端拖进度条、切后台都会直接断流，属正常现象，不必刷栈
+                self.close_connection = True
+
+    # ---- 状态汇总
+    def api_state(self):
+        me = self.cur_user() or {}
+        is_admin = (me.get("role") or "user") == "admin"
+        projs = []
+        for d in sorted(PROJ_ROOT.iterdir(), key=lambda x: x.stat().st_mtime, reverse=True):
+            if d.is_dir():
+                p = jload(d / "project.json")
+                if p and (is_admin or can_access_project(p, me)):
+                    projs.append(project_brief(p))
+        comfy_info = {"alive": False}
+        try:
+            if comfy.server_alive(CFG):
+                st = comfy.get(CFG, "/system_stats", timeout=4)
+                dev = (st.get("devices") or [{}])[0]
+                q = comfy.get(CFG, "/queue", timeout=4)
+                comfy_info = {
+                    "alive": True,
+                    "device": dev.get("name", ""),
+                    "vram_total": round((dev.get("vram_total") or 0) / 2 ** 30, 1),
+                    "vram_free": round((dev.get("vram_free") or 0) / 2 ** 30, 1),
+                    "vram_used": round(((dev.get("vram_total") or 0) - (dev.get("vram_free") or 0)) / 2 ** 30, 1),
+                    "running": len(q.get("queue_running") or []),
+                    "pending": len(q.get("queue_pending") or []),
+                    "version": (st.get("system") or {}).get("comfyui_version", ""),
+                    "ws": bool(MONITOR and MONITOR.connected),
+                }
+        except Exception:
+            pass
+        with JLOCK:
+            jobs = [job_view(JOBS[i]) for i in reversed(JORDER)
+                    if i in JOBS and (is_admin or (JOBS[i].get("owner") or AUTH_USER) == me.get("user"))][:40]
+        ips = lan_ips()
+        adm = None
+        if is_admin:
+            users = list((load_users().get("users") or {}).values())
+            adm = {"pending_users": sum(1 for u in users if u.get("status") == "pending"),
+                   "pending_assets": len(pending_scan())}
+        q = queue_stats(fresh=True)
+        myq = me_queue_view(me["user"]) if me else None
+        return {"ok": True, "comfy": comfy_info, "projects": projs, "jobs": jobs,
+                "queue": q, "my_queue": myq,
+                "me": user_public(me) | {"left": quota_left(me)} if me else None,
+                "admin": adm,
+                "lan": [f"http://{ip}:{PORT}" for ip in ips], "port": PORT,
+                "tunnel": tunnel_info(), "ffmpeg": FFMPEG,
+                "assets": str(ASSETS), "library": str(LIBRARY),
+                "mylib": str(user_lib_dir(me["user"])) if me else "",
+                "library_cats": lib_categories(),
+                "my_cats": lib_categories(user_lib_dir(me["user"])) if me else []}
+
+    # ---- GET
+    def do_GET(self):
+        u = comfy.urllib.parse.urlparse(self.path)
+        parts = [x for x in u.path.split("/") if x]
+        qs = comfy.urllib.parse.parse_qs(u.query)
+        try:
+            if not parts or parts[0] == "index.html":
+                return self.send_file(WEB / "index.html", cache="no-store")
+            if parts[0] in ("app.js", "style.css", "favicon.ico"):
+                return self.send_file(WEB / parts[0], cache="no-store")
+            if parts[0] in ("apidoc", "apidoc.html"):
+                return self.send_file(WEB / "apidoc.html", cache="no-store")
+            if parts[0] == "api":
+                return self.route_api_get(parts[1:], qs)
+            if parts[0] == "media" and len(parts) >= 3:
+                # 工程素材只给本工程的主人看；管理员可看全部
+                me = self.cur_user()
+                if not me:
+                    return self.err("未登录", 401)
+                pid = parts[1]
+                proj = jload(pdir(pid) / "project.json") or {}
+                if not can_access_project(proj, me):
+                    return self.err("无权访问这个画布", 403)
+                rel = comfy.urllib.parse.unquote("/".join(parts[2:]))
+                return self.send_file(safe_child(pdir(pid), rel))
+            if parts[0] == "asset" and len(parts) >= 2:
+                # 公共资产库里的原始文件（支持 Range，视频可直接拖动进度）
+                if not self.cur_user():
+                    return self.err("未登录", 401)
+                rel = comfy.urllib.parse.unquote("/".join(parts[1:]))
+                return self.send_file(safe_child(LIBRARY, rel))
+            if parts[0] == "uasset" and len(parts) >= 2:
+                # 当前用户私有资产库的文件，只有本人能取
+                me = self.cur_user()
+                if not me:
+                    return self.err("未登录", 401)
+                rel = comfy.urllib.parse.unquote("/".join(parts[1:]))
+                return self.send_file(safe_child(user_lib_dir(me["user"]), rel))
+            if parts[0] == "pending" and len(parts) >= 3:
+                me = self.cur_user()
+                if not me or (me.get("role") or "user") != "admin":
+                    return self.err("无权访问", 403)
+                rel = comfy.urllib.parse.unquote("/".join(parts[1:]))
+                return self.send_file(safe_child(PENDING, rel))
+            return self.err("not found", 404)
+        except PermissionError as e:
+            return self.err(e, 403)
+        except Exception as e:
+            if os.environ.get("STUDIO_DEBUG"):
+                traceback.print_exc()
+            return self.err(e, 500)
+
+    def _cookies(self) -> dict:
+        out = {}
+        for part in (self.headers.get("Cookie") or "").split(";"):
+            if "=" in part:
+                k, v = part.strip().split("=", 1)
+                out[k] = v
+        return out
+
+    def cur_user(self) -> dict | None:
+        # 外置 API：请求头带 X-API-Key 即可，不用走登录 cookie
+        key = self.headers.get("X-API-Key") or self._qs_key()
+        if key:
+            u = user_by_key(key)
+            if u and u.get("status") == "active":
+                return u
+            return None
+        return session_user(self._cookies().get("sid") or "")
+
+    def _qs_key(self) -> str:
+        try:
+            qs = comfy.urllib.parse.parse_qs(comfy.urllib.parse.urlparse(self.path).query)
+            return (qs.get("key") or [""])[0]
+        except Exception:
+            return ""
+
+    def authed(self) -> bool:
+        return self.cur_user() is not None
+
+    # ---- 外置 API：GET 部分
+    def ext_get(self, parts: list[str], qs: dict):
+        me = self.cur_user()
+        if not me:
+            return self.err("缺少或无效的 X-API-Key（在网页右上角头像里复制）", 401)
+        uname = me["user"]
+        what = parts[0] if parts else "ping"
+        if what in ("ping", "", "doc"):
+            alive = False
+            try:
+                alive = bool(comfy.server_alive(CFG))
+            except Exception:
+                pass
+            return self.json_out({"ok": True, "server": "H3Studio", "api_version": 1,
+                                  "user": uname, "role": me.get("role") or "user",
+                                  "quota": int(me.get("quota") or 0), "left": quota_left(me),
+                                  "comfy_alive": alive, "queue": me_queue_view(uname),
+                                  "docs": "/apidoc"})
+        if what == "queue":
+            return self.json_out({"ok": True, **queue_stats(fresh=True),
+                                  "my": me_queue_view(uname)})
+        if what == "projects":
+            out = []
+            for d in sorted(PROJ_ROOT.iterdir(), key=lambda x: x.stat().st_mtime, reverse=True):
+                if d.is_dir():
+                    pr = jload(d / "project.json")
+                    if pr and can_access_project(pr, me):
+                        out.append(project_brief(pr))
+            return self.json_out({"ok": True, "projects": out})
+        if what == "project" and len(parts) >= 2:
+            pr = pload(parts[1])
+            if not can_access_project(pr, me):
+                return self.err("无权访问这个画布", 403)
+            return self.json_out({"ok": True, "project": project_ext_view(pr)})
+        if what == "job" and len(parts) >= 2:
+            j = JOBS.get(parts[1])
+            if not j:
+                return self.err("任务不存在", 404)
+            if (me.get("role") or "user") != "admin" and (j.get("owner") or "") != uname:
+                return self.err("无权查看这个任务", 403)
+            return self.json_out({"ok": True, "job": job_view(j),
+                                  "queue": me_queue_view(uname)})
+        if what == "wait":
+            ids = [x for x in (qs.get("ids", [""])[0] or "").split(",") if x.strip()]
+            if not ids:
+                return self.err("要带 ?ids=任务id,任务id")
+            tmo = float(qs.get("timeout", ["900"])[0] or 900)
+            views, timed_out = wait_jobs(ids, timeout=min(tmo, 3600))
+            return self.json_out({"ok": True, "timed_out": timed_out, "jobs": views,
+                                  "queue": me_queue_view(uname)})
+        if what == "apikey":
+            return self.json_out({"ok": True, "user": uname, "apikey": me.get("apikey") or ""})
+        return self.err("未知的 ext 接口", 404)
+
+    # ---- 外置 API：写操作
+    def ext_post(self, parts: list[str], qs: dict, body: dict):
+        me = self.cur_user()
+        if not me:
+            return self.err("缺少或无效的 X-API-Key（在网页右上角头像里复制）", 401)
+        uname = me["user"]
+        what = parts[0] if parts else ""
+
+        def pid_of() -> str:
+            return str(body.get("pid") or body.get("project") or (qs.get("pid") or [""])[0] or "")
+
+        def load_owned(pid: str) -> dict:
+            pr = pload(pid)
+            if not can_access_project(pr, me):
+                raise PermissionError("无权访问这个画布")
+            return pr
+
+        if what == "project":
+            pr = new_project(body.get("name") or "未命名画布", body.get("logline", ""),
+                             body.get("style", ""), body.get("aspect", "9:16"), owner=uname)
+            return self.json_out({"ok": True, "project": project_ext_view(pr)})
+
+        if what == "delete":
+            pr = load_owned(pid_of())
+            shutil.rmtree(pdir(pr["id"]), ignore_errors=True)
+            return self.json_out({"ok": True, "deleted": pr["id"]})
+
+        if what == "asset":
+            pr = load_owned(pid_of())
+            n = int(self.headers.get("Content-Length") or 0)
+            if n <= 0:
+                return self.err("请求体是空的：把文件二进制直接 POST 上来")
+            if n > EXT_MAX_UPLOAD:
+                return self.err("单个素材不能超过 300MB", 413)
+            buf = bytearray()
+            while len(buf) < n:
+                chunk = self.rfile.read(min(1 << 20, n - len(buf)))
+                if not chunk:
+                    break
+                buf += chunk
+            name = (qs.get("name") or [""])[0] or body.get("name") or "asset.png"
+            rel = ext_save_bytes(pr["id"], name, bytes(buf))
+            return self.json_out({"ok": True, "rel": rel, "url": f"/media/{pr['id']}/{rel}",
+                                  "size": len(buf)})
+
+        if what == "character":
+            pr = load_owned(pid_of())
+            c = ext_add_character(pr, body, {})
+            psave(pr)
+            return self.json_out({"ok": True, "character": c["id"], "name": c["name"],
+                                  "still": c.get("still"), "project": project_ext_view(pr)})
+
+        if what == "shot":
+            pr = load_owned(pid_of())
+            items = body.get("shots") if isinstance(body.get("shots"), list) else [body]
+            made = [ext_add_shot(pr, it, {}) for it in items]
+            psave(pr)
+            return self.json_out({"ok": True,
+                                  "shots": [{"id": x["id"], "title": x["title"]} for x in made],
+                                  "project": project_ext_view(pr)})
+
+        if what == "generate":
+            pr = load_owned(pid_of())
+            ids = body.get("shots")
+            if not ids or ids == "all":
+                ids = [s["id"] for s in pr["shots"]]
+            if not isinstance(ids, list):
+                ids = [ids]
+            if not ids:
+                return self.err("这个画布还没有镜头")
+            left = quota_left(me)
+            if left >= 0 and len(ids) > left:
+                return self.err(f"剩余生成次数不够：这次要 {len(ids)} 次，只剩 {left} 次")
+            prm_common = ext_gen_params(body)
+            jobs = []
+            for sid in ids:
+                shot = find_shot(pr, sid)
+                j = job_new("take", f"{pr['name']} · {shot['title']}", pr["id"],
+                            {"shot": sid, **prm_common}, est=300, user=uname)
+                jobs.append(job_view(j))
+            return self.json_out({"ok": True, "jobs": jobs,
+                                  "queue": me_queue_view(uname),
+                                  "hint": "GET /api/ext/wait?ids=... 或不断 GET /api/ext/job/{id} 看进度"})
+
+        if what == "final":
+            pr = load_owned(pid_of())
+            if not any(s.get("takes") for s in pr["shots"]):
+                return self.err("还没有任何成片，先跑几个镜头")
+            j = job_new("final", f"{pr['name']} · 合成成片", pr["id"], {}, est=90, user=uname)
+            views, timed_out = wait_jobs([j["id"]], timeout=float(body.get("timeout") or 600))
+            v = views[0] if views else {}
+            if v.get("status") == "error":
+                return self.err(v.get("error") or "合成失败", 500)
+            pr = pload(pr["id"])
+            return self.json_out({"ok": True, "timed_out": timed_out,
+                                  "final": project_ext_view(pr).get("final")})
+
+        if what == "build":
+            return self.ext_build(me, body)
+
+        return self.err("未知的 ext 接口", 404)
+
+    def ext_build(self, me: dict, body: dict):
+        """一个 recipe 从素材跑到成片：建画布 → 落素材 → 角色 → 分镜 → 排队 → 等 → 合成。"""
+        uname = me["user"]
+        t_start = time.time()
+        pid = str(body.get("pid") or "")
+        if pid:
+            pr = pload(pid)
+            if not can_access_project(pr, me):
+                raise PermissionError("无权访问这个画布")
+            created = False
+        else:
+            pr = new_project(body.get("name") or "未命名画布", body.get("logline", ""),
+                             body.get("style", ""), body.get("aspect", "9:16"), owner=uname)
+            created = True
+
+        asset_map: dict[str, str] = {}
+        for fn, raw in (body.get("assets") or {}).items():
+            asset_map[fn] = ext_save_bytes(pr["id"], fn, b64_bytes(raw))
+
+        chars = []
+        for it in (body.get("characters") or []):
+            if not isinstance(it, dict):
+                continue
+            chars.append(ext_add_character(pr, it, asset_map))
+
+        shots = []
+        for it in (body.get("shots") or []):
+            if not isinstance(it, dict):
+                continue
+            shots.append(ext_add_shot(pr, it, asset_map))
+        if not shots and not (pr.get("shots") or []):
+            return self.err("recipe 里没有 shots，也没有可复用的镜头")
+        psave(pr)
+
+        ids = [s["id"] for s in (shots or pr["shots"])]
+        left = quota_left(me)
+        if body.get("wait", True) and left >= 0 and len(ids) > left:
+            return self.err(f"剩余生成次数不够：这次要 {len(ids)} 次，只剩 {left} 次")
+
+        prm_common = ext_gen_params(body)
+        jobs = []
+        for sid in ids:
+            shot = find_shot(pr, sid)
+            j = job_new("take", f"{pr['name']} · {shot['title']}", pr["id"],
+                        {"shot": sid, **prm_common}, est=300, user=uname)
+            jobs.append(job_view(j))
+
+        out = {"ok": True, "project": project_ext_view(pr), "jobs": jobs,
+               "queue": me_queue_view(uname), "created": created}
+        if not body.get("wait", True):
+            out["hint"] = "未阻塞：用 GET /api/ext/wait?ids=" + ",".join(j["id"] for j in jobs)
+            return self.json_out(out)
+
+        views, timed_out = wait_jobs([j["id"] for j in jobs],
+                                     timeout=float(body.get("timeout") or 3600))
+        failed = [v for v in views if v.get("status") == "error"]
+        out["jobs"] = views
+        out["timed_out"] = timed_out
+        out["failed"] = len(failed)
+        pr = pload(pr["id"])
+        if body.get("concat", True) and not failed and not timed_out:
+            jf = job_new("final", f"{pr['name']} · 合成成片", pr["id"], {}, est=90, user=uname)
+            vf, _ = wait_jobs([jf["id"]], timeout=600)
+            pr = pload(pr["id"])
+            out["final"] = project_ext_view(pr).get("final")
+        else:
+            out["final"] = project_ext_view(pr).get("final")
+        out["project"] = project_ext_view(pr)
+        out["elapsed"] = round(time.time() - t_start, 1)
+        if failed:
+            out["errors"] = [{"id": v["id"], "title": v.get("title"), "error": v.get("error")} for v in failed]
+        return self.json_out(out)
+
+    def route_api_get(self, parts: list[str], qs: dict):
+        if not parts:
+            return self.err("no endpoint", 404)
+        if parts[0] == "ext":
+            try:
+                return self.ext_get(parts[1:], qs)
+            except PermissionError as e:
+                return self.err(e, 403)
+            except Exception as e:
+                if os.environ.get("STUDIO_DEBUG"):
+                    traceback.print_exc()
+                return self.err(e, 500)
+        if parts[0] == "me":
+            me = self.cur_user()
+            if not me:
+                return self.err("未登录", 401)
+            return self.json_out({"ok": True, **user_public(me), "left": quota_left(me),
+                                  "queue": me_queue_view(me["user"])})
+        me = self.cur_user()
+        if not me:
+            return self.err("未登录", 401)
+        if parts[0] == "state":
+            return self.json_out(self.api_state())
+        # 分镜详情预览：返回「真实送入模型的提示词」+ 本镜引用的图片（剧本页点分镜展开用）
+        if parts[0] == "project" and len(parts) >= 5 and parts[2] == "shot" and parts[4] == "prompt-preview":
+            pid, sid = parts[1], parts[3]
+            p = pload(pid)
+            if not can_access_project(p, me):
+                return self.err("无权访问这个画布", 403)
+            shot = find_shot(p, sid)
+            composed = compose_prompt(shot, None, p)
+            style = (p.get("style") or "").strip()
+            ca = character_anchor_text(p)
+            override = (shot.get("final_prompt") or "").strip()
+            auto_final = composed
+            if style:
+                auto_final = f"整体风格：{style}。\n\n{auto_final}"
+            if ca:
+                auto_final = f"{ca}\n\n{auto_final}"
+            # 用户手写了完整提示词时，展示的就是它（生成时也直接用它），不再叠加自动注入
+            final = override or auto_final
+            refs = shot_refs(shot)
+            chars = []
+            for name in refs["characters"]:
+                c = next((x for x in (p.get("characters") or []) if (x.get("name") or "").strip() == name), None)
+                if c:
+                    st = next((s for s in (c.get("states") or []) if s["id"] == c.get("state")), None)
+                    img = (st and st.get("file")) or c.get("still")
+                    chars.append({"name": name, "file": img,
+                                  "url": f"/media/{pid}/{img}" if img else None,
+                                  "anchor": (c.get("anchor") or "")[:200]})
+            bgs = []
+            for name in refs["backgrounds"]:
+                b = find_background(p, name)
+                if b:
+                    bgs.append({"name": name, "file": b.get("file"),
+                                "url": f"/media/{pid}/{b['file']}" if b.get("file") else None,
+                                "desc": (b.get("desc") or "")[:200]})
+            bg_rel, _ = find_background_image(p, shot)
+            ff = (shot.get("first_frame") or "").strip()
+            omni_specs = omni_reference_specs(p, shot)
+            omni = omni_ref_records(pid, omni_specs)
+            for r, s in zip(omni, omni_specs):
+                r["url"] = f"/media/{pid}/{r['file']}"
+                r["desc"] = (s.get("desc") or "")[:160]
+            # 与生成时保持一致：全能参考模式下会追加 <Picture N> 绑定段
+            send_prompt = final
+            if omni_specs:
+                bind = omni_binding_text(omni_specs)
+                send_prompt = (final.rstrip() + "\n\n" + bind) if override else (bind + "\n\n" + final)
+            return self.json_out({
+                "ok": True, "final_prompt": final, "composed": composed,
+                "auto_final": auto_final, "overridden": bool(override),
+                "style": style, "anchor": ca,
+                "send_prompt": send_prompt, "omni_mode": bool(omni_specs),
+                "shot": {"id": shot["id"], "title": shot.get("title") or "",
+                         "prompt": shot.get("prompt") or "", "final_prompt": shot.get("final_prompt") or "",
+                         "active_take": shot.get("active_take"), "takes": len(shot.get("takes") or [])},
+                "refs": {"characters": chars, "backgrounds": bgs,
+                         "first_frame": ff, "first_frame_url": f"/media/{pid}/{ff}" if ff else None,
+                         "auto_bg": bg_rel, "auto_bg_url": f"/media/{pid}/{bg_rel}" if bg_rel else None,
+                         "omni": omni},
+            })
+        if parts[0] == "project" and len(parts) >= 2:
+            p = pload(parts[1])
+            if not can_access_project(p, me):
+                return self.err("无权访问这个画布", 403)
+            decorate_posters(p)
+            prefill_posters_async(p["id"])
+            return self.json_out({"ok": True, "project": p})
+        if parts[0] == "options":
+            return self.json_out({"ok": True, "loras": lora_catalog(),
+                                  "qualities": QUALITY_OPTIONS,
+                                  "defaults": {"steps": 8, "lora": "none", "quality": "native"}})
+        if parts[0] == "admin":
+            if (me.get("role") or "user") != "admin":
+                return self.err("仅管理员可用", 403)
+            what = parts[1] if len(parts) > 1 else ""
+            if what == "users":
+                users = list((load_users().get("users") or {}).values())
+                users.sort(key=lambda u: (u.get("status") != "pending", u.get("created") or ""))
+                return self.json_out({"ok": True, "users": [user_public(u) for u in users],
+                                      "default_quota": DEFAULT_QUOTA})
+            if what == "pending":
+                return self.json_out({"ok": True, "items": pending_scan()})
+        if parts[0] == "queue":
+            return self.json_out({"ok": True, **queue_stats(fresh=True),
+                                  "my": me_queue_view(me["user"])})
+        if parts[0] == "jobs":
+            with JLOCK:
+                qmap = {x["id"]: x for x in queue_stats()["items"]}
+                return self.json_out({"ok": True,
+                                      "jobs": [job_view(JOBS[i], qmap) for i in reversed(JORDER)
+                                               if i in JOBS][:40]})
+        if parts[0] == "job" and len(parts) >= 2:
+            j = JOBS.get(parts[1])
+            return self.json_out({"ok": bool(j), "job": job_view(j) if j else None})
+        if parts[0] == "framepreview":
+            pid, take, t = qs.get("pid", [""])[0], qs.get("take", [""])[0], float(qs.get("t", ["0"])[0] or 0)
+            p = pload(pid)
+            shot_id = qs.get("shot", [""])[0]
+            shot = find_shot(p, shot_id)
+            tk = next((x for x in shot["takes"] if x["id"] == take), None)
+            if not tk:
+                return self.err("take 不存在", 404)
+            src = pdir(pid) / tk["file"]
+            key = hashlib.md5(f"{src.stat().st_mtime_ns}_{t:.2f}".encode()).hexdigest()[:12]
+            out = CACHE / f"fp_{key}.jpg"
+            if not out.is_file():
+                ff(["-ss", f"{max(0.0, t):.3f}", "-i", src, "-frames:v", "1",
+                    "-vf", "scale=480:-2", "-q:v", "4", out])
+            return self.send_file(out)
+        if parts[0] == "qr":
+            # 手机扫码入口：把当前局域网地址编成二维码，省得手输 IP
+            try:
+                import segno
+            except ImportError:
+                return self.err("缺少 segno，执行：python -m pip install segno", 500)
+            ip = (qs.get("ip", [""])[0] or "").strip()
+            full = (qs.get("u", [""])[0] or "").strip()
+            port = (qs.get("port", [str(PORT)])[0] or "").strip()
+            if not port.isdigit():
+                port = str(PORT)
+            if re.fullmatch(r"https?://[A-Za-z0-9.\-:/_?=&%]{4,200}", full):
+                # 外网隧道地址整条编进去（https + 域名），手机扫码后直接走公网
+                url = full
+            else:
+                if not re.fullmatch(r"[0-9a-fA-F.:]{3,45}", ip):
+                    ips = lan_ips()
+                    ip = ips[0] if ips else "127.0.0.1"
+                url = f"http://{ip}:{port}/"
+            buf = io.BytesIO()
+            segno.make(url, error="m").save(buf, kind="svg", scale=7, border=2,
+                                            dark="#0a0d12", light="#ffffff")
+            data = buf.getvalue()
+            self.send_response(200)
+            self.send_header("Content-Type", "image/svg+xml; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(data)
+            return
+        if parts[0] == "poster":
+            # 缩略帧：给列表/卡片用，避免每张卡片都去解码整段视频
+            pid = qs.get("pid", [""])[0]
+            rel = qs.get("file", [""])[0]
+            try:
+                t = float(qs.get("t", ["0.2"])[0] or 0.2)
+            except ValueError:
+                t = 0.2
+            proj = jload(pdir(pid) / "project.json") or {}
+            if not can_access_project(proj, me):
+                return self.err("无权访问这个画布", 403)
+            src = safe_child(pdir(pid), rel)
+            if not src.is_file():
+                return self.err("没有这个文件", 404)
+            if src.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp"):
+                return self.send_file(src)
+            # 优先用 take 旁边的静态封面（<name>_p.jpg），一次生成长期有效
+            post = take_poster(pid, {"file": rel})
+            if post:
+                return self.send_file(post)
+            key = hashlib.md5(f"{src.stat().st_mtime_ns}_{t:.2f}".encode()).hexdigest()[:14]
+            out = CACHE / f"po_{key}.jpg"
+            if not out.is_file():
+                try:
+                    ff(["-ss", f"{t:.2f}", "-i", src, "-frames:v", "1",
+                        "-vf", "scale=520:-2", "-q:v", "5", out])
+                except Exception:
+                    ff(["-i", src, "-frames:v", "1", "-vf", "scale=520:-2", "-q:v", "5", out])
+            return self.send_file(out)
+        if parts[0] == "library":
+            cat = qs.get("cat", [""])[0]
+            q = qs.get("q", [""])[0]
+            typ = qs.get("type", [""])[0]
+            scope = "public" if qs.get("scope", ["mine"])[0] == "public" else "mine"
+            root = lib_root_for(scope, me)
+            return self.json_out({"ok": True, "scope": scope,
+                                  "cats": lib_categories(root),
+                                  "items": lib_scan(cat, q, typ, root, scope),
+                                  "root": str(root), "assets": str(ASSETS),
+                                  "can_edit": scope == "mine" or (me.get("role") or "user") == "admin"})
+        if parts[0] == "assetposter":
+            # 资产库视频缩略帧，抽帧缓存在 cache/，列表滚动不会反复解码
+            rel = qs.get("rel", [""])[0]
+            try:
+                t = float(qs.get("t", ["0.3"])[0] or 0.3)
+            except ValueError:
+                t = 0.3
+            scope = "public" if qs.get("scope", ["public"])[0] == "public" else "mine"
+            src = safe_child(lib_root_for(scope, me), rel)
+            if not src.is_file():
+                return self.err("没有这个文件", 404)
+            if lib_kind(src) == "image":
+                return self.send_file(src)
+            key = hashlib.md5(f"{src.stat().st_mtime_ns}_{t:.2f}".encode()).hexdigest()[:14]
+            out = CACHE / f"la_{key}.jpg"
+            if not out.is_file():
+                try:
+                    ff(["-ss", f"{max(0.0, t):.2f}", "-i", src, "-frames:v", "1",
+                        "-vf", "scale=520:-2", "-q:v", "5", out])
+                except Exception:
+                    ff(["-i", src, "-frames:v", "1", "-vf", "scale=520:-2", "-q:v", "5", out])
+            return self.send_file(out)
+        if parts[0] == "comfy":
+            if not comfy.server_alive(CFG):
+                return self.json_out({"ok": True, "alive": False})
+            st = comfy.get(CFG, "/system_stats")
+            dev = (st.get("devices") or [{}])[0]
+            q = comfy.get(CFG, "/queue")
+            return self.json_out({"ok": True, "alive": True, "device": dev.get("name"),
+                                  "vram_total": round((dev.get("vram_total") or 0) / 2 ** 30, 1),
+                                  "vram_free": round((dev.get("vram_free") or 0) / 2 ** 30, 1),
+                                  "vram_used": round(((dev.get("vram_total") or 0) - (dev.get("vram_free") or 0)) / 2 ** 30, 1),
+                                  "running": len(q.get("queue_running") or []),
+                                  "pending": len(q.get("queue_pending") or [])})
+        return self.err("unknown api", 404)
+
+    # ---- POST / PATCH / DELETE
+    def do_PATCH(self):
+        self._mutate("PATCH")
+
+    def do_DELETE(self):
+        self._mutate("DELETE")
+
+    def do_POST(self):
+        self._mutate("POST")
+
+    def do_OPTIONS(self):
+        self.send_response(204)
+        self._cors()
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def _mutate(self, method: str):
+        u = comfy.urllib.parse.urlparse(self.path)
+        parts = [x for x in u.path.split("/") if x]
+        qs = comfy.urllib.parse.parse_qs(u.query)
+        try:
+            return self.route_mutate(method, parts, qs)
+        except KeyError as e:
+            return self.err(str(e), 404)
+        except PermissionError as e:
+            return self.err(e, 403)
+        except Exception as e:
+            if os.environ.get("STUDIO_DEBUG"):
+                traceback.print_exc()
+            return self.err(e, 500)
+
+    def route_mutate(self, method: str, parts: list[str], qs: dict):
+        if len(parts) < 2 or parts[0] != "api":
+            return self.err("not found", 404)
+        head = parts[1]
+        # 只有 JSON 请求才预读 body；上传接口是裸二进制，提前读会把流吃掉导致卡死
+        ct = (self.headers.get("Content-Type") or "").lower()
+        body = (self.body_json()
+                if method in ("POST", "PATCH") and "application/json" in ct
+                and int(self.headers.get("Content-Length") or 0) else {})
+
+        cookie_hdr = f"sid={{}}; Path=/; Max-Age={7 * 86400}; HttpOnly; SameSite=Lax"
+
+        # ---- 注册 / 登录 / 登出 / 改密
+        if head == "register" and method == "POST":
+            name = (body.get("user") or "").strip()
+            pw = body.get("password") or ""
+            if not re.fullmatch(r"[\w\-.\u4e00-\u9fa5]{2,20}", name):
+                return self.err("账号 2–20 位，只能用字母、数字、下划线、中文")
+            if len(pw) < 6:
+                return self.err("密码至少 6 位")
+            d = load_users()
+            users = d.setdefault("users", {})
+            if name in users:
+                return self.err("这个账号已经有人用了", 409)
+            users[name] = new_user_rec(name, pw, status="pending",
+                                      quota=int(body.get("quota") or DEFAULT_QUOTA),
+                                      note=(body.get("note") or "").strip()[:60])
+            save_users(d)
+            user_lib_dir(name).mkdir(parents=True, exist_ok=True)
+            return self.json_out({"ok": True, "pending": True,
+                                  "message": "注册申请已提交，等管理员审核通过后就能登录"})
+        if head == "login" and method == "POST":
+            name = (body.get("user") or "").strip()
+            u = get_user(name)
+            if not u or _pw_hash(body.get("password") or "", u.get("salt") or "") != u.get("hash"):
+                return self.err("账号或密码不正确", 401)
+            st = u.get("status") or "active"
+            if st == "pending":
+                return self.err("账号还在审核中，请等管理员通过后再登录", 403)
+            if st != "active":
+                return self.err("账号已停用，请联系管理员", 403)
+            tok = new_session(name)
+            return self.json_out({"ok": True, "user": name, "role": u.get("role") or "user",
+                                  "left": quota_left(u), "quota": int(u.get("quota") or 0)},
+                                 cookies=[cookie_hdr.format(tok)])
+        me = self.cur_user()
+        if not me:
+            return self.err("未登录", 401)
+        if head == "logout" and method == "POST":
+            SESSIONS.pop(self._cookies().get("sid"), None)
+            return self.json_out({"ok": True}, cookies=["sid=; Path=/; Max-Age=0; SameSite=Lax"])
+        if head == "password" and method == "POST":
+            if _pw_hash(body.get("old") or "", me.get("salt") or "") != me.get("hash"):
+                return self.err("原密码不正确", 400)
+            new = (body.get("new") or "").strip()
+            if len(new) < 6:
+                return self.err("新密码至少 6 位", 400)
+            d = load_users()
+            u = d["users"][me["user"]]
+            u["salt"] = secrets.token_hex(8)
+            u["hash"] = _pw_hash(new, u["salt"])
+            save_users(d)
+            SESSIONS.clear()
+            tok = new_session(me["user"])
+            return self.json_out({"ok": True}, cookies=[cookie_hdr.format(tok)])
+
+        # ---- 外置 API（X-API-Key）
+        if head == "ext":
+            try:
+                return self.ext_post(parts[2:], qs, body)
+            except PermissionError as e:
+                return self.err(e, 403)
+            except KeyError as e:
+                return self.err(f"找不到对象：{e}", 404)
+            except Exception as e:
+                if os.environ.get("STUDIO_DEBUG"):
+                    traceback.print_exc()
+                return self.err(e, 500)
+
+        # ---- 管理员：用户审核 / 额度 / 公共库审核
+        if head == "admin":
+            if (me.get("role") or "user") != "admin":
+                return self.err("仅管理员可用", 403)
+            action = parts[2] if len(parts) > 2 else ""
+            if action == "user" and method == "POST":
+                target = (body.get("user") or "").strip()
+                d = load_users()
+                users = d.get("users") or {}
+                if target not in users:
+                    return self.err("账号不存在", 404)
+                u = users[target]
+                act = body.get("action") or ""
+                if act == "approve":
+                    u["status"] = "active"
+                    if body.get("quota") is not None:
+                        try:
+                            u["quota"] = int(body.get("quota"))
+                        except (TypeError, ValueError):
+                            pass
+                elif act == "disable":
+                    if target == me["user"]:
+                        return self.err("不能停用自己的账号")
+                    u["status"] = "disabled"
+                    for t, sess in list(SESSIONS.items()):
+                        if sess.get("user") == target:
+                            SESSIONS.pop(t, None)
+                elif act == "enable":
+                    u["status"] = "active"
+                elif act == "quota":
+                    try:
+                        u["quota"] = int(body.get("quota"))
+                    except (TypeError, ValueError):
+                        return self.err("额度要填整数（-1 = 不限）")
+                elif act == "reset_used":
+                    u["used"] = 0
+                elif act == "password":
+                    pw = (body.get("password") or "").strip()
+                    if len(pw) < 6:
+                        return self.err("密码至少 6 位")
+                    u["salt"] = secrets.token_hex(8)
+                    u["hash"] = _pw_hash(pw, u["salt"])
+                    for t, sess in list(SESSIONS.items()):
+                        if sess.get("user") == target:
+                            SESSIONS.pop(t, None)
+                elif act in ("newkey", "setkey"):
+                    if act == "setkey":
+                        key = (body.get("key") or "").strip()
+                        if len(key) < 16:
+                            return self.err("Key 至少 16 位")
+                        if any(x.get("apikey") == key for x in users.values() if x is not u):
+                            return self.err("这个 Key 已经被别的账号用了")
+                        u["apikey"] = key
+                    else:
+                        u["apikey"] = new_api_key()
+                    if target == AUTH_USER:
+                        try:
+                            (DATA / "apikey.txt").write_text(u["apikey"] + "\n", encoding="utf-8")
+                        except OSError:
+                            pass
+                elif act == "note":
+                    u["note"] = (body.get("note") or "").strip()[:60]
+                elif act == "delete":
+                    if target == me["user"]:
+                        return self.err("不能删除自己的账号")
+                    users.pop(target, None)
+                    for t, sess in list(SESSIONS.items()):
+                        if sess.get("user") == target:
+                            SESSIONS.pop(t, None)
+                else:
+                    return self.err("未知操作", 400)
+                save_users(d)
+                return self.json_out({"ok": True,
+                                      "users": [user_public(x) for x in d["users"].values()]})
+            if action == "review" and method == "POST":
+                qid = (body.get("id") or "").strip()
+                d = safe_child(PENDING, qid)
+                meta = jload(d / "meta.json")
+                if not meta:
+                    return self.err("审核项不存在", 404)
+                if body.get("approve"):
+                    cat = clean_name(body.get("cat") or meta.get("cat") or "公共素材",
+                                     "公共素材")
+                    src = d / meta["name"]
+                    dest_dir = safe_child(LIBRARY, cat)
+                    dest_dir.mkdir(parents=True, exist_ok=True)
+                    dest = dest_dir / clean_name(meta["name"], meta["name"])
+                    if dest.exists():
+                        dest = dest_dir / f"{dest.stem}_{uid('', 4)}{dest.suffix}"
+                    shutil.move(str(src), str(dest))
+                    pending_drop(qid)
+                    return self.json_out({"ok": True, "rel": lib_rel(dest), "cat": cat})
+                pending_drop(qid)
+                return self.json_out({"ok": True, "rejected": True})
+            return self.err("未知管理操作", 404)
+
+        # 上传（原始二进制，名字走 query）
+        if head == "upload" and method == "POST":
+            pid = parts[2] if len(parts) > 2 else ""
+            name = (qs.get("name", ["upload.bin"])[0] or "upload.bin")
+            name = re.sub(r"[^\w\-.]+", "_", name)
+            n = int(self.headers.get("Content-Length") or 0)
+            dest = pdir(pid) / "uploads" / f"{uid('u', 5)}_{name}"
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            with open(dest, "wb") as f:
+                left = n
+                while left > 0:
+                    chunk = self.rfile.read(min(1 << 20, left))
+                    if not chunk:
+                        break
+                    f.write(chunk)
+                    left -= len(chunk)
+            rel = str(dest.relative_to(pdir(pid))).replace("\\", "/")
+            return self.json_out({"ok": True, "file": rel, "url": f"/media/{pid}/{rel}"})
+
+        # ---- 公共资产库：分类 = library 下的一级目录
+        if head == "library":
+            action = parts[2] if len(parts) > 2 else ""
+            scope = "public" if (qs.get("scope", [""])[0] == "public"
+                                 or body.get("scope") == "public") else "mine"
+            is_admin = (me.get("role") or "user") == "admin"
+            # 公共库对所有登录用户可读可引用；写操作（上传/改名/删除）只有管理员能做，
+            # 普通用户走「我的资产库 → 提交审核」，通过后才会出现在公共库。
+            if scope == "public" and not is_admin and action not in ("use", ""):
+                return self.err("公共资产库由管理员维护：请先上传到「我的资产库」，再提交审核", 403)
+            root = lib_root_for(scope, me)
+
+            if action == "upload" and method == "POST":
+                cat = clean_name(qs.get("cat", [""])[0], "")
+                name = clean_name(qs.get("name", ["asset.bin"])[0], "asset.bin")
+                dest_dir = safe_child(root, cat) if cat else root
+                dest_dir.mkdir(parents=True, exist_ok=True)
+                dest = dest_dir / f"{uid('a', 5)}_{name}"
+                n = int(self.headers.get("Content-Length") or 0)
+                with open(dest, "wb") as f:
+                    left = n
+                    while left > 0:
+                        chunk = self.rfile.read(min(1 << 20, left))
+                        if not chunk:
+                            break
+                        f.write(chunk)
+                        left -= len(chunk)
+                rel = lib_rel(dest, root)
+                return self.json_out({"ok": True, "rel": rel, "url": lib_url(rel, scope),
+                                      "scope": scope, "cats": lib_categories(root)})
+            if action == "mkdir" and method == "POST":
+                cat = clean_name(body.get("cat") or "", "")
+                if not cat:
+                    return self.err("分类名不能为空")
+                (root / cat).mkdir(parents=True, exist_ok=True)
+                return self.json_out({"ok": True, "cats": lib_categories(root)})
+            if action == "import" and method == "POST":
+                # 把项目里已有的 take / 定妆图 / 成片收进资产库
+                pid = body.get("pid") or ""
+                proj = pload(pid)
+                if not can_access_project(proj, me):
+                    return self.err("无权访问这个画布", 403)
+                src = safe_child(pdir(pid), body.get("rel") or "")
+                if not src.is_file():
+                    return self.err("源文件不存在", 404)
+                dest = lib_copy(src, clean_name(body.get("cat") or "", ""),
+                                body.get("name") or src.name, root)
+                rel = lib_rel(dest, root)
+                return self.json_out({"ok": True, "rel": rel, "url": lib_url(rel, scope),
+                                      "scope": scope, "cats": lib_categories(root)})
+            if action == "ingest" and method == "POST":
+                pid = body.get("pid") or ""
+                pd = pdir(pid)
+                if not (pd / "project.json").is_file():
+                    return self.err("项目不存在", 404)
+                if not can_access_project(pload(pid), me):
+                    return self.err("无权访问这个画布", 403)
+                cat = clean_name(body.get("cat") or "", "")
+                dest_dir = safe_child(root, cat) if cat else root
+                dest_dir.mkdir(parents=True, exist_ok=True)
+                copied = 0
+                for sub in ("takes", "stills"):
+                    d = pd / sub
+                    if not d.is_dir():
+                        continue
+                    for f in d.iterdir():
+                        if not f.is_file():
+                            continue
+                        dest = dest_dir / f.name
+                        if dest.exists():
+                            if dest.stat().st_size == f.stat().st_size:
+                                continue
+                            dest = dest_dir / f"{dest.stem}_{uid('', 4)}{dest.suffix}"
+                        shutil.copy2(f, dest)
+                        copied += 1
+                fin = pd / "final.mp4"
+                if fin.is_file():
+                    dest = dest_dir / f"{pid}_final.mp4"
+                    if not dest.exists():
+                        shutil.copy2(fin, dest)
+                        copied += 1
+                return self.json_out({"ok": True, "copied": copied, "cat": cat,
+                                      "scope": scope, "cats": lib_categories(root)})
+            if action == "move" and method == "POST":
+                src = safe_child(root, body.get("rel") or "")
+                if not src.is_file():
+                    return self.err("文件不存在", 404)
+                cat = clean_name(body.get("cat") or "", "")
+                dest_dir = safe_child(root, cat) if cat else root
+                dest_dir.mkdir(parents=True, exist_ok=True)
+                dest = dest_dir / src.name
+                if dest.resolve() != src.resolve() and dest.exists():
+                    return self.err("目标分类已有同名文件")
+                shutil.move(str(src), str(dest))
+                return self.json_out({"ok": True, "rel": lib_rel(dest, root),
+                                      "cats": lib_categories(root)})
+            if action == "delete" and method == "POST":
+                src = safe_child(root, body.get("rel") or "")
+                if not src.is_file():
+                    return self.err("文件不存在", 404)
+                src.unlink()
+                return self.json_out({"ok": True})
+            if action == "submit" and method == "POST":
+                # 我的资产库 → 公共库审核队列
+                src = safe_child(user_lib_dir(me["user"]), body.get("rel") or "")
+                if not src.is_file():
+                    return self.err("文件不存在", 404)
+                cat = clean_name(body.get("cat") or "", "") or clean_name(src.parent.name, "公共素材")
+                meta = pending_new(src, me["user"], cat, body.get("name") or src.name)
+                return self.json_out({"ok": True, "pending": meta,
+                                      "message": "已提交，等管理员审核通过后会进公共资产库"})
+            if action == "use" and method == "POST":
+                # 把库里的素材应用到当前项目：首帧 / 定妆图 / 单纯上传
+                src = safe_child(root, body.get("rel") or "")
+                pid = body.get("pid") or ""
+                if not src.is_file():
+                    return self.err("文件不存在", 404)
+                p = pload(pid)
+                if not can_access_project(p, me):
+                    return self.err("无权访问这个画布", 403)
+                target = body.get("target") or "upload"
+                if target in ("frame", "still") and lib_kind(src) == "video":
+                    # 首帧 / 定妆图只吃图片：视频资产先抽一帧再挂上去
+                    info = probe(src)
+                    frame_dir = pdir(pid) / "frames"
+                    frame_dir.mkdir(parents=True, exist_ok=True)
+                    out = frame_dir / f"lib_{uid('', 5)}.png"
+                    ff_frame(src, min(0.4, max(0.0, info["dur"] / 2)), out)
+                    rel = str(out.relative_to(pdir(pid))).replace("\\", "/")
+                else:
+                    dest = reuse_or_copy(src, pdir(pid) / "uploads", "u")
+                    rel = str(dest.relative_to(pdir(pid))).replace("\\", "/")
+                if target == "frame":
+                    shots = p.get("shots") or []
+                    if not shots:
+                        return self.err("先加一个镜头再设首帧", 400)
+                    sid = body.get("sid") or shots[0]["id"]
+                    shot = find_shot(p, sid)
+                    shot["first_frame"] = rel
+                    return self.json_out({"ok": True, "file": rel, "shot": shot,
+                                          "project": psave(p)})
+                if target == "still":
+                    chars = p.get("characters") or []
+                    if not chars:
+                        ch = {"id": uid("c", 5), "name": body.get("name") or "主角",
+                              "anchor": "", "still": None, "states": [], "state": None}
+                        chars.append(ch)
+                        p["characters"] = chars
+                    cid = body.get("cid") or chars[0]["id"]
+                    ch = next((c for c in chars if c["id"] == cid), None)
+                    if not ch:
+                        return self.err("角色不存在", 404)
+                    st = ensure_char_state(ch, rel, body.get("state_name"))
+                    ch["still"] = st["file"]
+                    ch["state"] = st["id"]
+                    return self.json_out({"ok": True, "file": rel, "state": st,
+                                          "character": ch, "project": psave(p)})
+                if target == "take":
+                    shots = p.get("shots") or []
+                    if not shots:
+                        return self.err("先加一个镜头再放片段", 400)
+                    sid = body.get("sid") or shots[0]["id"]
+                    shot = find_shot(p, sid)
+                    takes_dir = pdir(pid) / "takes"
+                    takes_dir.mkdir(parents=True, exist_ok=True)
+                    dest = reuse_or_copy(src, takes_dir, "t")
+                    trel = str(dest.relative_to(pdir(pid))).replace("\\", "/")
+                    info = probe(dest)
+                    rec = {"id": uid("k", 5), "file": trel, "created": now_s(),
+                           "seed": 0, "prompt": "", "dur": info["dur"],
+                           "w": info["w"], "h": info["h"], "kind": "library",
+                           "note": "资产库拖入", "prompt_id": None, "elapsed": 0,
+                           "first_frame": None}
+                    shot["takes"].append(rec)
+                    # 资产库拖入的片段同样是候选，不自动采用（已有采用版本时保留用户定稿）
+                    if not shot.get("active_take"):
+                        shot["active_take"] = rec["id"]
+                    shot["status"] = "ready"
+                    return self.json_out({"ok": True, "file": trel, "take": rec,
+                                          "shot": shot, "project": psave(p)})
+                return self.json_out({"ok": True, "file": rel, "url": f"/media/{pid}/{rel}"})
+            return self.err("unknown library action", 404)
+
+        if head == "project":
+            if method == "POST" and len(parts) == 2:
+                p = new_project(body.get("name") or "未命名画布", body.get("logline", ""),
+                                body.get("style", ""), body.get("aspect", "9:16"),
+                                owner=me["user"])
+                return self.json_out({"ok": True, "project": p})
+            if len(parts) >= 3:
+                pid = parts[2]
+                sub = parts[3] if len(parts) > 3 else ""
+                proj = pload(pid)
+                if not can_access_project(proj, me):
+                    return self.err("无权访问这个画布", 403)
+                if method == "DELETE" and not sub:
+                    shutil.rmtree(pdir(pid), ignore_errors=True)
+                    return self.json_out({"ok": True, "deleted": proj["id"]})
+                return self.project_mutate(method, pid, parts[4:], sub, body)
+        if head == "job" and len(parts) >= 4 and parts[3] == "cancel":
+            j = JOBS.get(parts[2])
+            if not j:
+                return self.err("任务不存在", 404)
+            if (me.get("role") or "user") != "admin" and (j.get("owner") or "") != me["user"]:
+                return self.err("不能中断别人的任务", 403)
+            j["cancel"] = True
+            try:
+                comfy.post(CFG, "/interrupt", {})
+            except Exception:
+                pass
+            return self.json_out({"ok": True})
+        return self.err("unknown api", 404)
+
+    def project_mutate(self, method: str, pid: str, rest: list[str], sub: str, body: dict):
+        p = pload(pid)
+        me = self.cur_user()
+        if not can_access_project(p, me):
+            return self.err("无权访问这个画布", 403)
+        uname = (me or {}).get("user") or ""
+
+        if sub == "" and method == "PATCH":
+            for k in ("name", "logline", "style", "aspect", "notes", "active_character", "backgrounds"):
+                if k in body:
+                    p[k] = body[k]
+            if "aspect" in body:
+                w, h = ASPECTS.get(body["aspect"], (768, 1344))
+                p["width"], p["height"] = w, h
+                for s in p["shots"]:
+                    s["width"], s["height"] = w, h
+            return self.json_out({"ok": True, "project": psave(p)})
+
+        if sub == "shot":
+            if method == "POST" and not rest:
+                s = new_shot(p, body)
+                psave(p)
+                return self.json_out({"ok": True, "shot": s, "project": p})
+            sid = rest[0] if rest else ""
+            action = rest[1] if len(rest) > 1 else ""
+            shot = find_shot(p, sid)
+
+            if method == "PATCH" and not action:
+                for k in ("title", "scene", "timeline", "audio", "prompt", "final_prompt", "duration",
+                          "width", "height", "seed", "first_frame", "note", "status"):
+                    if k in body:
+                        shot[k] = body[k]
+                return self.json_out({"ok": True, "shot": shot, "project": psave(p)})
+            if method == "DELETE" and not action:
+                p["shots"] = [s for s in p["shots"] if s["id"] != sid]
+                return self.json_out({"ok": True, "project": psave(p)})
+
+            if action == "move":
+                idx = next(i for i, s in enumerate(p["shots"]) if s["id"] == sid)
+                delta = int(body.get("delta") or 0)
+                j = max(0, min(len(p["shots"]) - 1, idx + delta))
+                p["shots"].insert(j, p["shots"].pop(idx))
+                return self.json_out({"ok": True, "project": psave(p)})
+            if action == "duplicate":
+                cp = copy.deepcopy(shot)
+                cp["id"] = uid("s")
+                cp["takes"] = []
+                cp["active_take"] = None
+                cp["title"] = shot["title"] + " 副本"
+                idx = next(i for i, s in enumerate(p["shots"]) if s["id"] == sid)
+                p["shots"].insert(idx + 1, cp)
+                return self.json_out({"ok": True, "project": psave(p)})
+            if action == "use":
+                tid = body.get("take")
+                if not any(t["id"] == tid for t in shot["takes"]):
+                    return self.err("take 不存在", 404)
+                shot["active_take"] = tid
+                return self.json_out({"ok": True, "project": psave(p)})
+            if action == "gen":
+                j = job_new("take", f"{p['name']} · {shot['title']}",
+                            pid, {"shot": sid, **body}, est=300, user=uname)
+                return self.json_out({"ok": True, "job": job_view(j)})
+            if action == "keyframe":
+                j = job_new("keyframe", f"{p['name']} · {shot['title']} · 角色关键帧",
+                            pid, {"shot": sid, **body}, est=180, user=uname)
+                return self.json_out({"ok": True, "job": job_view(j)})
+            if action == "repair":
+                mode = body.get("mode") or "window"
+                kinds = {"window": "repair_window", "tail": "repair_tail",
+                         "fresh": "repair_fresh"}
+                kind = kinds.get(mode, "repair_window")
+                label = {"window": "窗口重绘", "tail": "接力重绘", "fresh": "换种子重跑"}[mode]
+                j = job_new(kind, f"{p['name']} · {shot['title']} · {label}",
+                            pid, {"shot": sid, **body}, est=280, user=uname)
+                return self.json_out({"ok": True, "job": job_view(j)})
+            if action == "frame":
+                # 从某个 take 抽帧，用作首帧 / 下载
+                tid = body.get("take") or shot.get("active_take")
+                tk = next((t for t in shot["takes"] if t["id"] == tid), None)
+                if not tk:
+                    return self.err("没有可用成片", 404)
+                src = pdir(pid) / tk["file"]
+                info = probe(src)
+                at = body.get("at") or "first"
+                t = 0.0 if at == "first" else (max(0.0, info["dur"] - 1.0 / FPS) if at == "last" else float(body.get("t") or 0))
+                out = pdir(pid) / "frames" / f"{sid}_{at}_{tk['id']}.png"
+                ff_frame(src, t, out)
+                rel = str(out.relative_to(pdir(pid))).replace("\\", "/")
+                if body.get("set_first", True):
+                    shot["first_frame"] = rel
+                    psave(p)
+                return self.json_out({"ok": True, "file": rel, "url": f"/media/{pid}/{rel}",
+                                      "shot": shot if body.get("set_first", True) else None})
+            if action == "chain":
+                # 用上一镜末帧接力，保证跨镜连续
+                idx = next(i for i, s in enumerate(p["shots"]) if s["id"] == sid)
+                if idx == 0:
+                    return self.err("这是第一镜，前面没有可接力的画面")
+                prev = p["shots"][idx - 1]
+                tk = next((t for t in prev["takes"] if t["id"] == prev.get("active_take")), None) \
+                    or (prev["takes"][-1] if prev["takes"] else None)
+                if not tk:
+                    return self.err("上一镜还没有成片")
+                src = pdir(pid) / tk["file"]
+                info = probe(src)
+                out = pdir(pid) / "frames" / f"{sid}_chain_{tk['id']}.png"
+                ff_frame(src, max(0.0, info["dur"] - 1.0 / FPS), out)
+                shot["first_frame"] = str(out.relative_to(pdir(pid))).replace("\\", "/")
+                psave(p)
+                return self.json_out({"ok": True, "shot": shot, "project": p})
+
+        if sub == "character":
+            if method == "POST" and not rest:
+                c = {"id": uid("c", 5), "name": body.get("name") or "角色",
+                     "anchor": body.get("anchor", ""), "still": None,
+                     "states": [], "state": None}
+                p.setdefault("characters", []).append(c)
+                return self.json_out({"ok": True, "character": c, "project": psave(p)})
+            cid = rest[0] if rest else ""
+            ch = next((c for c in p.get("characters") or [] if c["id"] == cid), None)
+            if not ch:
+                return self.err("角色不存在", 404)
+            if method == "DELETE":
+                p["characters"] = [c for c in p["characters"] if c["id"] != cid]
+                return self.json_out({"ok": True, "project": psave(p)})
+            if method == "PATCH":
+                for k in ("name", "anchor"):
+                    if k in body:
+                        ch[k] = body[k]
+                if body.get("still"):
+                    st = ensure_char_state(ch, body["still"], body.get("state_name"))
+                    ch["still"] = st["file"]
+                    ch["state"] = st["id"]
+                if body.get("state"):
+                    st = next((s for s in ch.get("states") or [] if s["id"] == body["state"]), None)
+                    if not st:
+                        return self.err("状态不存在", 404)
+                    ch["state"] = st["id"]
+                    ch["still"] = st["file"]
+                return self.json_out({"ok": True, "project": psave(p)})
+            if len(rest) > 1 and rest[1] == "still":
+                j = job_new("still", f"{p['name']} · {ch['name']} 定妆", pid,
+                            {"character": cid, **body}, est=200, user=uname)
+                return self.json_out({"ok": True, "job": job_view(j)})
+
+        if sub == "import-script" and method == "POST":
+            # 规范化导入别的 AI 生成的提示词：shots 数组，容错字段名/类型
+            raw = body.get("shots")
+            if raw is None:
+                raw = body.get("data") or body.get("script") or []
+            if isinstance(raw, str):
+                try:
+                    raw = json.loads(raw)
+                except Exception as e:
+                    return self.err("JSON 解析失败：" + str(e), 400)
+            if not isinstance(raw, list):
+                return self.err("需要一个 shots 数组", 400)
+            if body.get("mode") == "replace":
+                p["shots"] = []
+            created, errors = [], []
+            for i, item in enumerate(raw):
+                if not isinstance(item, dict):
+                    errors.append(f"第 {i + 1} 项不是对象，已跳过")
+                    continue
+                data = {}
+                for k in ("title", "scene", "timeline", "audio", "prompt",
+                          "duration", "seed", "first_frame", "width", "height"):
+                    if k in item and item[k] is not None:
+                        data[k] = item[k]
+                # 兼容中文常用字段名（别的 AI 可能输出「画面/时间线/音轨」）
+                if not data.get("scene") and isinstance(item.get("画面"), str):
+                    data["scene"] = item["画面"]
+                if not data.get("timeline") and isinstance(item.get("时间线"), str):
+                    data["timeline"] = item["时间线"]
+                if not data.get("audio") and isinstance(item.get("音轨"), str):
+                    data["audio"] = item["音轨"]
+                if not data.get("title") and isinstance(item.get("标题"), str):
+                    data["title"] = item["标题"]
+                # 结构化引用 → 转成剧本里的引用块（@角色… / @背景…）
+                toks = []
+                for ref in (item.get("refs") or item.get("引用") or []):
+                    if not isinstance(ref, dict):
+                        continue
+                    typ = str(ref.get("type") or ref.get("类型") or "").strip().lower()
+                    nm = str(ref.get("name") or ref.get("名称") or "").strip()
+                    if not nm:
+                        continue
+                    if typ in ("角色", "character", "char"):
+                        pose = str(ref.get("pose") or ref.get("姿态") or "").strip()
+                        toks.append(f"@角色：{nm}|姿态：{pose}|" if pose else f"@角色：{nm}|")
+                    else:
+                        toks.append(f"@背景：{nm}|")
+                if toks:
+                    data["scene"] = ((data.get("scene") or "").rstrip() + "\n" + " ".join(toks)).strip()
+                try:
+                    data["duration"] = max(2.0, min(15.0, float(data.get("duration") or 5)))
+                except (TypeError, ValueError):
+                    data["duration"] = 5.0
+                created.append(new_shot(p, data))
+            psave(p)
+            return self.json_out({"ok": True, "created": len(created),
+                                  "errors": errors, "project": p})
+
+        if sub == "queue" and method == "POST":
+            ids = body.get("shots") or []
+            left = quota_left(me or {})
+            if left >= 0 and len(ids) > left:
+                return self.err(f"剩余生成次数不够：这次要 {len(ids)} 次，只剩 {left} 次")
+            prm = ext_gen_params(body)
+            created = []
+            qmap = {}
+            for sid in ids:
+                shot = find_shot(p, sid)
+                created.append(job_new("take", f"{p['name']} · {shot['title']}",
+                                       pid, {"shot": sid, **prm}, est=300, user=uname))
+            qmap = {x["id"]: x for x in queue_stats(fresh=True)["items"]}
+            created = [job_view(j, qmap) for j in created]
+            return self.json_out({"ok": True, "jobs": created})
+
+        if sub == "final" and method == "POST":
+            j = job_new("final", f"{p['name']} · 合成成片", pid, {}, est=90, user=uname)
+            return self.json_out({"ok": True, "job": job_view(j)})
+
+        if sub == "export" and method == "POST":
+            p = pload(pid)
+            if not (p.get("final") or {}).get("file"):
+                return self.err("还没有合成成片", 400)
+            return self.json_out({"ok": True, "url": f"/media/{pid}/{p['final']['file']}"})
+
+        return self.err("unknown action", 404)
+
+
+# --------------------------------------------------------------------- main
+def ensure_monitor() -> None:
+    global MONITOR
+    if MONITOR is None and comfy.server_alive(CFG):
+        MONITOR = WsMonitor(CFG["base_url"], CLIENT_ID)
+        MONITOR.start()
+
+
+def proc_alive(pid: int) -> bool:
+    """判断进程是否还活着。
+
+    别用 os.kill(pid, 0)：Windows 上它不走「探测」语义，会直接 TerminateProcess
+    把隧道自己杀掉。这里用 tasklist 查，只读不伤。
+    """
+    if not pid:
+        return False
+    if os.name == "nt":
+        try:
+            r = subprocess.run(
+                ["tasklist", "/FI", f"PID eq {pid}", "/NH"],
+                capture_output=True, text=True, timeout=6, encoding="utf-8", errors="ignore",
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            return str(pid) in (r.stdout or "")
+        except Exception:
+            return False
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except Exception:
+        return False
+
+
+def tunnel_info() -> dict:
+    """读 tunnel.py 落盘的状态，供界面显示外网入口。
+
+    校园网开了设备隔离时，局域网地址对手机是死的，只有这条公网隧道能用。
+    """
+    try:
+        d = json.loads(TUNNEL_STATE.read_text(encoding="utf-8"))
+    except Exception:
+        return {"url": None, "state": "off"}
+    url = d.get("url")
+    alive = proc_alive(int(d.get("pid") or 0)) if url else False
+    return {
+        "url": url if alive else None,
+        "state": "up" if alive else ("dead" if url else "off"),
+        "provider": d.get("provider"),
+        "started": d.get("started"),
+    }
+
+
+def firewall_ok(port: int) -> str:
+    """查 Windows 防火墙有没有为这个端口放行入站。
+
+    返回 ok / missing / na。手机连不上十次有九次卡在这一层，
+    宁可启动时多喊一句，也好过让人对着超时页发呆。
+    """
+    if os.name != "nt":
+        return "na"
+    try:
+        r = subprocess.run(
+            ["netsh", "advfirewall", "firewall", "show", "rule", f"name=ComfyStudio{port}"],
+            capture_output=True, text=True, timeout=8, encoding="utf-8", errors="ignore",
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        out = (r.stdout or "") + (r.returncode and (r.stderr or "") or "")
+        if "No rules match" in out or "没有与指定标准" in out or not out.strip():
+            return "missing"
+        if str(port) in out:
+            return "ok"
+        return "missing"
+    except Exception:
+        return "unknown"
+
+
+def main(argv: list[str]) -> int:
+    global PORT
+    for i, a in enumerate(argv):
+        if a in ("--port", "-p") and i + 1 < len(argv):
+            PORT = int(argv[i + 1])
+        if a == "--help":
+            print(__doc__)
+            return 0
+
+    migrate_users_data()
+    ensure_api_keys()
+    # STUDIO_NO_WORKER=1 只给自检用：任务照进队列但不真跑，方便验证排队位次
+    if os.environ.get("STUDIO_NO_WORKER") != "1":
+        threading.Thread(target=worker_loop, name="jobs", daemon=True).start()
+    ensure_monitor()
+
+    httpd = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
+    httpd.daemon_threads = True
+    ips = lan_ips()
+    print("─" * 58)
+    print("  H3 视界工坊  ·  本地视频工作台")
+    print("─" * 58)
+    print(f"  本机    http://127.0.0.1:{PORT}")
+    if ips:
+        print(f"  局域网  http://{ips[0]}:{PORT}   ← 手机同一 Wi-Fi 打开")
+        if len(ips) > 1:
+            print(f"          （另有 {len(ips) - 1} 个虚拟网卡地址：{', '.join(ips[1:4])}）")
+    print(f"  ComfyUI {CFG['base_url']}  ({'在线' if comfy.server_alive(CFG) else '离线，生成时自动拉起'})")
+    print(f"  ffmpeg  {FFMPEG}")
+    print(f"  素材    {ASSETS}  (projects / library / cache)")
+    if firewall_ok(PORT) == "missing":
+        print("─" * 58)
+        print(f"  ! 防火墙没给 {PORT} 放行，手机可能连不上。以管理员身份跑一次：")
+        print(f'    netsh advfirewall firewall add rule name=ComfyStudio{PORT} '
+              f'dir=in action=allow protocol=TCP localport={PORT}')
+    print("─" * 58)
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        print("\n已停止")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

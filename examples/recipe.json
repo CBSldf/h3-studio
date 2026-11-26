@@ -1,0 +1,22 @@
+{
+  "name": "API 示例 · 雨夜回头",
+  "aspect": "9:16",
+  "style": "次世代写实 CG，电影级自然柔光，低饱和清冷夜景，浅景深",
+  "notes": "最小可用 recipe：无参考图，走文生视频；要做角色一致性就补 assets + characters",
+  "shots": [
+    {
+      "title": "S01 雨夜回头",
+      "scene": "雨夜的老街，霓虹灯牌在积水里拉出长影，一个穿深灰风衣的背影站在路中央",
+      "timeline": "[0s-2s] 背影静止，雨丝斜落；[2s-4s] 缓慢回头看向镜头；[4s-5s] 停住，焦点落在眼睛",
+      "audio": "雨声密集 + 远处车流 + 低频氛围铺底",
+      "duration": 5,
+      "seed": 20261126
+    }
+  ],
+  "quality": "native",
+  "lora": "none",
+  "use_omni_ref": true,
+  "wait": true,
+  "concat": true,
+  "timeout": 1800
+}

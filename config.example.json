@@ -1,0 +1,24 @@
+{
+  "base_url": "http://127.0.0.1:8188",
+  "port": 8188,
+  "comfy_root": "D:/ComfyUI",
+  "python": "D:/ComfyUI/.venv/Scripts/python.exe",
+  "models_root": "D:/ComfyUI/models",
+  "output_dir": "D:/ComfyUI/output",
+  "input_dir": "D:/ComfyUI/input",
+  "client_id": "h3-studio",
+  "studio": {
+    "port": 8300,
+    "assets_dir": ""
+  },
+  "net": {
+    "hf_endpoints": [
+      "https://hf-mirror.com",
+      "https://huggingface.co"
+    ],
+    "pip_index": [
+      "https://mirrors.aliyun.com/pypi/simple/",
+      "https://pypi.org/simple"
+    ]
+  }
+}

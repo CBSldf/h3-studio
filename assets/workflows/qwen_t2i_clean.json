@@ -1,0 +1,63 @@
+{
+  "1": {
+    "class_type": "UNETLoader",
+    "_meta": { "title": "Qwen-Image 扩散模型" },
+    "inputs": { "unet_name": "qwen_image_fp8_e4m3fn.safetensors", "weight_dtype": "default" }
+  },
+  "2": {
+    "class_type": "CLIPLoader",
+    "_meta": { "title": "文本编码器" },
+    "inputs": { "clip_name": "qwen_2.5_vl_7b_fp8_scaled.safetensors", "type": "qwen_image", "device": "default" }
+  },
+  "3": {
+    "class_type": "VAELoader",
+    "_meta": { "title": "VAE" },
+    "inputs": { "vae_name": "qwen_image_vae.safetensors" }
+  },
+  "4": {
+    "class_type": "CLIPTextEncode",
+    "_meta": { "title": "正向提示词" },
+    "inputs": { "text": "a cute cat", "clip": ["2", 0] }
+  },
+  "5": {
+    "class_type": "CLIPTextEncode",
+    "_meta": { "title": "负向提示词" },
+    "inputs": { "text": "text, watermark, blurry", "clip": ["2", 0] }
+  },
+  "6": {
+    "class_type": "EmptySD3LatentImage",
+    "_meta": { "title": "画布尺寸" },
+    "inputs": { "width": 1024, "height": 1024, "batch_size": 1 }
+  },
+  "7": {
+    "class_type": "ModelSamplingAuraFlow",
+    "_meta": { "title": "采样偏移" },
+    "inputs": { "shift": 3.1, "model": ["1", 0] }
+  },
+  "8": {
+    "class_type": "KSampler",
+    "_meta": { "title": "采样" },
+    "inputs": {
+      "seed": 123456789,
+      "steps": 20,
+      "cfg": 4.0,
+      "sampler_name": "euler",
+      "scheduler": "simple",
+      "denoise": 1.0,
+      "model": ["7", 0],
+      "positive": ["4", 0],
+      "negative": ["5", 0],
+      "latent_image": ["6", 0]
+    }
+  },
+  "9": {
+    "class_type": "VAEDecode",
+    "_meta": { "title": "解码" },
+    "inputs": { "samples": ["8", 0], "vae": ["3", 0] }
+  },
+  "10": {
+    "class_type": "SaveImage",
+    "_meta": { "title": "保存" },
+    "inputs": { "filename_prefix": "Qwen-Pet", "images": ["9", 0] }
+  }
+}

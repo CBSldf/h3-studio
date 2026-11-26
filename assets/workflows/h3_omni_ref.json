@@ -1,0 +1,99 @@
+{
+  "1": {
+    "class_type": "UNETLoader",
+    "_meta": { "title": "H3 全能参考主模型（Remix / REF2VA）" },
+    "inputs": {
+      "unet_name": "FeiHou_MiniMax-H3_Remix_HSA_turbo_v0.8_int8_convrotHQ_pruned.safetensors",
+      "weight_dtype": "default"
+    }
+  },
+  "2": {
+    "class_type": "CLIPLoader",
+    "_meta": { "title": "文本编码器" },
+    "inputs": {
+      "clip_name": "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+      "type": "minimax",
+      "device": "default"
+    }
+  },
+  "3": {
+    "class_type": "VAELoader",
+    "_meta": { "title": "视频 VAE" },
+    "inputs": { "vae_name": "minimax_h3_video_vae_fp16.safetensors" }
+  },
+  "4": {
+    "class_type": "VAELoader",
+    "_meta": { "title": "音频 VAE" },
+    "inputs": { "vae_name": "minimax_h3_audio_vae_fp32.safetensors" }
+  },
+  "6": {
+    "class_type": "MiniMaxH3ReferenceToVideo",
+    "_meta": { "title": "原生全能参考（最多 9 图）" },
+    "inputs": {
+      "clip": ["2", 0],
+      "vae": ["3", 0],
+      "audio_vae": ["4", 0],
+      "prompt": "",
+      "width": 1344,
+      "height": 768,
+      "length": 124,
+      "ref_image_size": "match"
+    }
+  },
+  "7": {
+    "class_type": "BasicGuider",
+    "_meta": { "title": "引导器" },
+    "inputs": { "model": ["1", 0], "conditioning": ["6", 0] }
+  },
+  "8": {
+    "class_type": "KSamplerSelect",
+    "_meta": { "title": "采样器" },
+    "inputs": { "sampler_name": "res_multistep" }
+  },
+  "9": {
+    "class_type": "BasicScheduler",
+    "_meta": { "title": "步数 / 调度" },
+    "inputs": { "model": ["1", 0], "scheduler": "simple", "steps": 8, "denoise": 1.0 }
+  },
+  "10": {
+    "class_type": "RandomNoise",
+    "_meta": { "title": "随机种子" },
+    "inputs": { "noise_seed": 0 }
+  },
+  "11": {
+    "class_type": "SamplerCustomAdvanced",
+    "_meta": { "title": "采样" },
+    "inputs": {
+      "noise": ["10", 0],
+      "guider": ["7", 0],
+      "sampler": ["8", 0],
+      "sigmas": ["9", 0],
+      "latent_image": ["6", 1]
+    }
+  },
+  "12": {
+    "class_type": "VAEDecode",
+    "_meta": { "title": "解码画面" },
+    "inputs": { "samples": ["11", 0], "vae": ["3", 0] }
+  },
+  "13": {
+    "class_type": "VAEDecodeAudio",
+    "_meta": { "title": "解码音轨" },
+    "inputs": { "samples": ["11", 0], "vae": ["4", 0] }
+  },
+  "14": {
+    "class_type": "CreateVideo",
+    "_meta": { "title": "合成视频" },
+    "inputs": { "images": ["12", 0], "audio": ["13", 0], "fps": 24 }
+  },
+  "15": {
+    "class_type": "SaveVideo",
+    "_meta": { "title": "保存视频" },
+    "inputs": {
+      "video": ["14", 0],
+      "filename_prefix": "video/MiniMaxH3_OmniRef",
+      "format": "auto",
+      "codec": "auto"
+    }
+  }
+}
