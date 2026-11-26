@@ -4,7 +4,7 @@
 > **剧本 → 角色 → 分镜 → 产线 → 修片 → 成片** 的六步流水线。
 > 零框架、零前端构建、纯标准库 HTTP 服务，手机同 Wi-Fi 也能直接操作。
 
-作者：**CBSldf** · 许可：**CC BY-NC 4.0**（署名 + 非商业，商用请联系作者）
+仓库：<https://gitee.com/CBSldf/h3-studio>　作者：**CBSldf** · 许可：**CC BY-NC 4.0**（署名 + 非商业，商用请联系作者）
 
 ---
 
@@ -40,7 +40,7 @@ H3 Studio 的做法很土但有效：
 ## 快速开始
 
 ```bash
-git clone <本仓库地址> h3-studio && cd h3-studio
+git clone https://gitee.com/CBSldf/h3-studio.git && cd h3-studio
 pip install pillow numpy imageio-ffmpeg
 
 cp config.example.json config.json
