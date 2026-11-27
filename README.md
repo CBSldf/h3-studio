@@ -19,6 +19,24 @@ H3 Studio 的做法很土但有效：
 - **单卡串行队列**。同一时刻只有一条视频在 GPU 上，进度直连 ComfyUI `/ws` 读真实采样步数。
 - **外置 API**。一条 recipe 从素材跑到成片，脚本 / AI Agent 不用读源码就能用。
 
+## 界面
+
+**首页** —— 一张画布一行进度；右上角常驻额度、ComfyUI 状态、手机扫码与 API 文档入口。
+
+![首页](docs/images/home.jpg)
+
+**网页工作流** —— 左边六步画布，中间当前阶段（这里是分镜），右边是选中镜头的首帧锚定、快捷动作与生成参数。一镜一卡，卡上直接标着时长、尺寸和 take 数。
+
+![网页工作流](docs/images/workflow.jpg)
+
+**成片** —— 按镜头顺序拼接各自「采用」的版本，改某一段只重跑那一段，其余直接复用缓存。
+
+![成片](docs/images/final.jpg)
+
+**手机端** —— 电脑与手机同一 Wi-Fi，打开终端打印的局域网地址即可；布局自动切单列，修片区间能直接用手指拖。
+
+<p align="center"><img src="docs/images/mobile.jpg" width="320" alt="手机端工作流"></p>
+
 ## 特性
 
 | 模块 | 说明 |
@@ -78,7 +96,8 @@ h3-studio/
 ├── docs/
 │   ├── usage.md              网页六步流水线操作手册
 │   ├── agent.md              Agent / 脚本出片手册
-│   └── deploy.md             部署、多用户、审核、备份、安全
+│   ├── deploy.md             部署、多用户、审核、备份、安全
+│   └── images/               README 里的界面截图
 └── examples/recipe.json      一条最小 recipe，可直接 POST
 ```
 
