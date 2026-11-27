@@ -587,9 +587,10 @@ function renderCenter() {
   if (!box || !S.project) return;
   const empty = canvasEmpty();
   box.hidden = !empty;
-  // 空画布时只留模板引导，跟 Updream 新建画布一致；有内容后再铺开节点
+  // 空画布也把六个节点铺出来：新项目第一步常常就是「把角色图拖进 ② 角色」，
+  // 节点藏起来就没有落点，拖过去只会看到禁止符号。引导文案改到底部，不压节点。
   const nodes = $('#nodes');
-  if (nodes) nodes.hidden = empty;
+  if (nodes) nodes.hidden = false;
   const wires = $('#wires');
   if (wires) wires.hidden = empty;
 }
@@ -2360,7 +2361,7 @@ function setFromPlayer(which) {
 
 /* ───────────────────────────── 公共资产库 ───────────────────────────── */
 const LIB = { open: false, scope: 'mine', cats: [], items: [], cat: '', q: '', type: '',
-              sel: null, root: '', canEdit: true };
+              sel: null, root: '', canEdit: true, loading: false, pending: [] };
 
 const sizeLabel = (n) => {
   const v = Number(n) || 0;
@@ -2397,15 +2398,21 @@ async function loadLibrary() {
   qs.set('cat', LIB.cat || '');
   if (LIB.q.trim()) qs.set('q', LIB.q.trim());
   if (LIB.type) qs.set('type', LIB.type);
+  LIB.loading = true;
+  renderLibrary();          // 先画骨架/进度条，别让用户对着空白以为库坏了
   let r;
   try {
     r = await api('/api/library?' + qs.toString());
   } catch (e) {
+    LIB.loading = false;
     const grid = $('#libGrid');
     if (grid) grid.innerHTML = `<div class="lib-empty">资产库接口出错：${esc(e.message)}
       <br><br><button class="btn sm ghost" data-act="librefresh">重试</button></div>`;
+    const prog = $('#libProg');
+    if (prog) prog.hidden = true;
     return;
   }
+  LIB.loading = false;
   LIB.cats = r.cats || [];
   LIB.items = r.items || [];
   LIB.root = r.root || '';
@@ -2437,6 +2444,25 @@ function renderLibrary() {
   }
   const grid = $('#libGrid');
   if (!grid) return;
+  const prog = $('#libProg');
+  if (prog) prog.hidden = !LIB.loading;
+  const pend = (LIB.pending || []).map((p) => `<div class="lib-item pending" title="正在上传 ${esc(p.name)}">
+      <div class="lib-thumb"><img src="${p.url}" alt="" draggable="false"><span class="lib-type">上传中</span></div>
+      <b>${esc(p.name)}</b>
+      <small>${p.scope === 'public' ? '公共库' : '我的库'} · ${esc(p.cat || '未分类')}</small>
+    </div>`).join('');
+  if (!LIB.items.length && (LIB.loading || pend)) {
+    // 首次读取 / 切库 / 刚上传：先给骨架或占位卡，否则空白几秒会被当成「库里没东西」
+    grid.innerHTML = `<div class="lib-hintbar"><i></i>${LIB.loading ? '正在读取资产库…' : '正在上传…'}</div>`
+      + pend
+      + Array.from({ length: 8 }).map(() => '<div class="lib-skel"><i></i><u></u><u></u></div>').join('');
+    return;
+  }
+  if (LIB.loading && LIB.items.length) {
+    // 已有内容时刷新，保留旧卡片 + 顶部细进度条，避免列表闪成空白
+    grid.innerHTML = `<div class="lib-hintbar"><i></i>正在刷新…</div>` + pend + LIB.items.map(libCard).join('');
+    return;
+  }
   if (!LIB.items.length) {
     const filtered = LIB.cat || LIB.q.trim() || LIB.type;
     grid.innerHTML = filtered
@@ -2451,11 +2477,14 @@ function renderLibrary() {
           <br><button class="btn sm ghost" data-act="librefresh">重新读取</button></div>`;
     return;
   }
-  grid.innerHTML = LIB.items.map((it) => {
-    const thumb = it.poster
-      ? `<img src="${it.poster}" alt="" loading="lazy" draggable="false">`
-      : `<span class="lib-ph">${it.type === 'audio' ? '♪' : '▢'}</span>`;
-    return `<button class="lib-item" draggable="true" data-act="libitem" data-rel="${esc(it.rel)}" data-type="${it.type}" title="${esc(it.rel)}">
+  grid.innerHTML = pend + LIB.items.map(libCard).join('');
+}
+
+function libCard(it) {
+  const thumb = it.poster
+    ? `<img src="${it.poster}" alt="" loading="lazy" draggable="false">`
+    : `<span class="lib-ph">${it.type === 'audio' ? '♪' : '▢'}</span>`;
+  return `<button class="lib-item" draggable="true" data-act="libitem" data-rel="${esc(it.rel)}" data-type="${it.type}" title="${esc(it.rel)}">
       <div class="lib-thumb">${thumb}
         <span class="lib-type">${TYPE_LABEL[it.type] || it.type}</span>
         ${it.dur ? `<span class="lib-dur">${clock(it.dur)}</span>` : ''}
@@ -2463,7 +2492,6 @@ function renderLibrary() {
       <b>${esc(it.name)}</b>
       <small>${esc(it.cat || '未分类')} · ${sizeLabel(it.size)}</small>
     </button>`;
-  }).join('');
 }
 
 function previewAsset(rel) {
@@ -2474,7 +2502,7 @@ function previewAsset(rel) {
   const view = $('#assetView');
   if (!modal || !view) return;
   if (it.type === 'video') view.innerHTML = `<video src="${it.url}" controls autoplay playsinline></video>`;
-  else if (it.type === 'image') view.innerHTML = `<img src="${it.url}" alt="">`;
+  else if (it.type === 'image') view.innerHTML = `<img src="${it.url}" alt="" draggable="true" data-asset-rel="${esc(it.rel)}" title="可以直接拖到画布节点上">`;
   else if (it.type === 'audio') view.innerHTML = `<audio src="${it.url}" controls></audio>`;
   else view.innerHTML = '<div class="dim" style="padding:30px">这个格式没法预览，可以直接下载</div>';
   $('#assetMeta').innerHTML = `<b>${esc(it.name)}</b>
@@ -2528,21 +2556,30 @@ function libUploadPick() {
   inp.onchange = async () => {
     const files = Array.from(inp.files || []);
     if (!files.length) return;
+    // 先挂本地预览占位卡：大视频上传要好几秒，没有占位就像「点了没反应」
+    LIB.pending = files.map((f) => ({
+      url: URL.createObjectURL(f), name: f.name, scope: LIB.scope, cat: LIB.cat || '',
+    }));
+    renderLibrary();
     try {
       for (const f of files) await libUpload(f);
       toast(`已上传 ${files.length} 个素材`);
-      await loadLibrary();
     } catch (e) { toast('上传失败：' + e.message, true); }
+    LIB.pending.forEach((p) => { try { URL.revokeObjectURL(p.url); } catch (err) { /* ignore */ } });
+    LIB.pending = [];
+    await loadLibrary();
   };
   inp.click();
 }
 
-async function libUpload(file) {
-  if (LIB.scope === 'public' && !LIB.canEdit) throw new Error('公共资产库由管理员维护，请切到「我的」上传');
-  const qs = new URLSearchParams({ scope: LIB.scope, cat: LIB.cat || '', name: file.name });
+async function libUpload(file, scope, cat) {
+  const sc = scope || LIB.scope;
+  if (sc === 'public' && !LIB.canEdit) throw new Error('公共资产库由管理员维护，请切到「我的」上传');
+  const qs = new URLSearchParams({ scope: sc, cat: cat !== undefined ? cat : (LIB.cat || ''), name: file.name });
   const r = await fetch('/api/library/upload?' + qs.toString(), { method: 'POST', body: file });
   const d = await r.json().catch(() => ({ ok: false, error: '返回不是 JSON' }));
   if (!d.ok) throw new Error(d.error || '上传失败');
+  d.type = d.type || (file.type.startsWith('video') ? 'video' : file.type.startsWith('audio') ? 'audio' : 'image');
   return d;
 }
 
@@ -2876,15 +2913,16 @@ async function ensureShotSel() {
   return r.shot.id;
 }
 
-async function dropAssetOnStage(payload, stage) {
+async function dropAssetOnStage(payload, stage, scope) {
   if (!S.project) return toast('先打开一张画布', true);
   const isVideo = payload.type === 'video';
+  const sc = scope || LIB.scope;
   try {
     if (stage === 'cast') {
       const r = await api('/api/library/use', {
         method: 'POST',
         body: {
-          rel: payload.rel, pid: S.project.id, target: 'still', scope: LIB.scope,
+          rel: payload.rel, pid: S.project.id, target: 'still', scope: sc,
           state_name: (payload.name || '').replace(/\.[^.]+$/, '').slice(0, 24),
         },
       });
@@ -2904,7 +2942,7 @@ async function dropAssetOnStage(payload, stage) {
     }
     const r = await api('/api/library/use', {
       method: 'POST',
-      body: { rel: payload.rel, pid: S.project.id, target: isVideo ? 'take' : 'frame', sid, scope: LIB.scope },
+      body: { rel: payload.rel, pid: S.project.id, target: isVideo ? 'take' : 'frame', sid, scope: sc },
     });
     S.project = r.project || (await api('/api/project/' + S.project.id)).project;
     renderWork();
@@ -2914,22 +2952,45 @@ async function dropAssetOnStage(payload, stage) {
   }
 }
 
+let DRAGPAY = null;   // 当前正在拖的素材（同页面拖拽的可靠兜底，不依赖 dataTransfer）
+
 function bindAssetDrag(canvas) {
+  // 拖拽来源不止资产库卡片：预览大图、资源管理器里的文件都应该能落到画布上。
+  // 关键是「能不能放」由有没有载荷决定，而不是由 body.asset-drag 这个临时类决定——
+  // 那一步只要没加上，dragover 就不会 preventDefault，浏览器直接画禁止符号。
+  const hasPayload = (dt) => {
+    if (!dt) return false;
+    const t = Array.from(dt.types || []);
+    return t.indexOf('application/x-h3-asset') >= 0 || t.indexOf('Files') >= 0;
+  };
+  const payloadFromDom = (el) => {
+    if (!el) return null;
+    const rel = (el.dataset && (el.dataset.rel || el.dataset.assetRel)) || '';
+    if (!rel) return null;
+    const it = (LIB.items || []).find((x) => x.rel === rel);
+    return it ? { rel: it.rel, type: it.type, name: it.name }
+      : { rel, type: (el.dataset.type || ''), name: rel.split('/').pop() };
+  };
+
   document.addEventListener('dragstart', (e) => {
-    const item = e.target.closest && e.target.closest('.lib-item');
-    if (!item) return;
-    const it = (LIB.items || []).find((x) => x.rel === item.dataset.rel);
-    if (!it) return;
-    e.dataTransfer.setData('application/x-h3-asset',
-      JSON.stringify({ rel: it.rel, type: it.type, name: it.name }));
+    const card = e.target.closest && e.target.closest('.lib-item');
+    const thumb = e.target.closest && e.target.closest('[data-asset-rel]');
+    const payload = payloadFromDom(card || thumb);
+    if (!payload) return;
+    DRAGPAY = payload;
+    try {
+      e.dataTransfer.setData('application/x-h3-asset', JSON.stringify(payload));
+      e.dataTransfer.setData('text/plain', payload.rel);
+    } catch (err) { /* 个别浏览器会拦自定义 MIME，靠 DRAGPAY 兜底 */ }
     e.dataTransfer.effectAllowed = 'copy';
     document.body.classList.add('asset-drag');
   });
-  document.addEventListener('dragend', clearDropMarks);
+  document.addEventListener('dragend', () => { DRAGPAY = null; clearDropMarks(); });
   canvas.addEventListener('dragover', (e) => {
-    if (!document.body.classList.contains('asset-drag')) return;
+    const files = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length;
+    if (!DRAGPAY && !hasPayload(e.dataTransfer) && !files) return;
     e.preventDefault();
-    e.dataTransfer.dropEffect = 'copy';
+    if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
     const node = e.target.closest('.node');
     $$('.node').forEach((n) => n.classList.toggle('drop-ok', n === node));
     canvas.classList.toggle('drop-any', !node && !!S.project && !(S.project.shots || []).length);
@@ -2937,17 +2998,34 @@ function bindAssetDrag(canvas) {
   canvas.addEventListener('dragleave', (e) => {
     if (!canvas.contains(e.relatedTarget)) clearDropMarks();
   });
-  canvas.addEventListener('drop', (e) => {
-    if (!document.body.classList.contains('asset-drag')) return;
+  canvas.addEventListener('drop', async (e) => {
+    const dt = e.dataTransfer || {};
+    const files = dt.files && dt.files.length ? Array.from(dt.files) : [];
+    if (!DRAGPAY && !hasPayload(dt) && !files.length) return;
     e.preventDefault();
     const node = e.target.closest('.node');
+    const empty = !(S.project && (S.project.shots || []).length);
+    let payload = DRAGPAY;
+    if (!payload) {
+      try { payload = JSON.parse(dt.getData('application/x-h3-asset') || 'null'); } catch (err) { payload = null; }
+    }
+    // 没落在具体节点上：空画布按「角色」接（新项目第一步基本是角色图），否则进当前镜头
     const stage = node ? (node.dataset.stage || '')
-      : ((S.project && !(S.project.shots || []).length) ? 'script' : '');
-    let payload = null;
-    try { payload = JSON.parse(e.dataTransfer.getData('application/x-h3-asset') || 'null'); } catch (err) { payload = null; }
+      : (payload && payload.type === 'video' ? 'script' : (empty ? 'cast' : 'frame'));
     clearDropMarks();
-    if (!payload) return toast('没读到素材，试试从资产库重新拖一次', true);
-    if (!stage) return toast('拖到节点上：角色节点＝定妆图，其余节点＝当前镜头', true);
+    DRAGPAY = null;
+    if (files.length) {
+      if (!/^(image|video)\//.test(files[0].type)) return toast('只支持图片和视频，音频请先传到资产库', true);
+      try {
+        toast(`正在上传 ${files.length} 个文件…`);
+        for (const f of files) {
+          const up = await libUpload(f, 'mine', '');
+          await dropAssetOnStage({ rel: up.rel, type: up.type, name: f.name }, stage, 'mine');
+        }
+      } catch (err) { toast('拖入失败：' + err.message, true); }
+      return;
+    }
+    if (!payload || !payload.rel) return toast('没读到素材，试试从资产库重新拖一次', true);
     dropAssetOnStage(payload, stage);
   });
 }
