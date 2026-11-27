@@ -3801,6 +3801,7 @@ class Handler(BaseHTTPRequestHandler):
             if body.get("mode") == "replace":
                 p["shots"] = []
             created, errors = [], []
+            seen_c, seen_b = [], []
             for i, item in enumerate(raw):
                 if not isinstance(item, dict):
                     errors.append(f"第 {i + 1} 项不是对象，已跳过")
@@ -3820,6 +3821,11 @@ class Handler(BaseHTTPRequestHandler):
                 if not data.get("title") and isinstance(item.get("标题"), str):
                     data["title"] = item["标题"]
                 # 结构化引用 → 转成剧本里的引用块（@角色… / @背景…）
+                # scene 里已经点过名的（很多 AI 两处都写）不再追加，否则同一角色被描述两遍、
+                # 参考图也可能挂两张，白白占掉 9 张全能参考的额度。
+                scene_now = data.get("scene") or ""
+                have_c = [m.group(1).strip() for m in RE_CHAR_REF.finditer(scene_now)]
+                have_b = [m.group(1).strip() for m in RE_BG_REF.finditer(scene_now)]
                 toks = []
                 for ref in (item.get("refs") or item.get("引用") or []):
                     if not isinstance(ref, dict):
@@ -3830,19 +3836,48 @@ class Handler(BaseHTTPRequestHandler):
                         continue
                     if typ in ("角色", "character", "char"):
                         pose = str(ref.get("pose") or ref.get("姿态") or "").strip()
+                        if nm in have_c:
+                            continue
+                        have_c.append(nm)
                         toks.append(f"@角色：{nm}|姿态：{pose}|" if pose else f"@角色：{nm}|")
                     else:
+                        if nm in have_b:
+                            continue
+                        have_b.append(nm)
                         toks.append(f"@背景：{nm}|")
                 if toks:
                     data["scene"] = ((data.get("scene") or "").rstrip() + "\n" + " ".join(toks)).strip()
+                for nm in have_c:
+                    if nm not in seen_c:
+                        seen_c.append(nm)
+                for nm in have_b:
+                    if nm not in seen_b:
+                        seen_b.append(nm)
                 try:
                     data["duration"] = max(2.0, min(15.0, float(data.get("duration") or 5)))
                 except (TypeError, ValueError):
                     data["duration"] = 5.0
                 created.append(new_shot(p, data))
             psave(p)
+            # 名字对不上是最常见的「导进来之后没反应」：库里没有这个名字，
+            # 生成时就不会挂参考图，画面完全不受控。这里直接把缺的名字点出来。
+            have_names_c = {(c.get("name") or "").strip() for c in (p.get("characters") or [])}
+            have_names_b = {(b.get("name") or "").strip() for b in (p.get("backgrounds") or [])}
+            warnings = []
+            miss_c = [n for n in seen_c if n not in have_names_c]
+            miss_b = [n for n in seen_b if n not in have_names_b]
+            if miss_c:
+                n_shot = sum(1 for s in created
+                             if any(n in shot_refs(s)["characters"] for n in miss_c))
+                warnings.append("角色库里没有「" + "」「".join(miss_c) + "」："
+                                + f"这 {n_shot} 镜不会挂角色参考图，人物形象不被锁定")
+            if miss_b:
+                n_shot = sum(1 for s in created
+                             if any(n in shot_refs(s)["backgrounds"] for n in miss_b))
+                warnings.append("背景库里没有「" + "」「".join(miss_b) + "」："
+                                + f"这 {n_shot} 镜会退回项目默认背景")
             return self.json_out({"ok": True, "created": len(created),
-                                  "errors": errors, "project": p})
+                                  "errors": errors, "warnings": warnings, "project": p})
 
         if sub == "queue" and method == "POST":
             ids = body.get("shots") or []

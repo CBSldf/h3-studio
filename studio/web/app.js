@@ -1988,6 +1988,38 @@ function showSpecModal() {
     </div>`);
 }
 
+/* 宽松解析：从 AI 对话框/微信里复制出来的 JSON 常带 ``` 围栏、前后说明文字、
+   全角引号冒号逗号、尾随逗号、BOM。逐级降级修正，原文合法时行为完全不变。 */
+function parseLooseJson(text) {
+  const notes = [];
+  let s = String(text == null ? '' : text).replace(/^\uFEFF/, '').trim();
+  if (!s) throw new Error('内容是空的');
+  // 1) markdown 代码围栏
+  const fence = s.match(/```[a-zA-Z0-9]*\s*([\s\S]*?)```/);
+  if (fence && fence[1]) { s = fence[1].trim(); notes.push('已去掉 ``` 代码围栏'); }
+  // 2) 丢掉前后说明文字（从第一个 { 或 [ 到最后 } 或 ]）
+  const start = s.search(/[{[]/);
+  if (start > 0) { s = s.slice(start); notes.push('已去掉开头的说明文字'); }
+  const end = Math.max(s.lastIndexOf('}'), s.lastIndexOf(']'));
+  if (end >= 0 && end < s.length - 1) { s = s.slice(0, end + 1); notes.push('已去掉结尾的多余文字'); }
+  const noTrail = s.replace(/,(\s*[}\]])/g, '$1');
+  const half = noTrail
+    .replace(/[\u201c\u201d]/g, '"')
+    .replace(/\uff1a/g, ':')
+    .replace(/\uff0c/g, ',');
+  for (const [i, cand] of [s, noTrail, half].entries()) {
+    try {
+      const value = JSON.parse(cand);
+      if (i === 1) notes.push('已去掉多余的尾随逗号');
+      if (i === 2) notes.push('已把全角引号/冒号/逗号换成半角');
+      return { value, notes };
+    } catch (e) { /* 继续降级 */ }
+  }
+  let msg = '';
+  try { JSON.parse(half); } catch (e) { msg = e.message; }
+  throw new Error(msg || 'JSON 结构不完整（括号/引号没配对）');
+}
+
 function showImportModal() {
   openModal('导入 JSON 分镜', `
     <p class="hint">粘贴别的 AI 按「提示词规范」生成的 JSON（顶层 { "shots": [...] }，也兼容直接给数组）。工具会自动校验：时长夹紧到 2–15s、缺字段补默认、中文键（画面/时间线/音轨/标题）也兼容。</p>
@@ -2008,16 +2040,33 @@ function showImportModal() {
 async function doImport() {
   const ta = $('#impJson');
   const mode = $('#impMode') ? $('#impMode').value : 'append';
-  let data;
-  try { data = JSON.parse(ta.value); } catch (e) { return toast('JSON 格式错：' + e.message, true); }
+  let parsed;
+  try { parsed = parseLooseJson(ta.value); } catch (e) { return toast('JSON 格式错：' + e.message, true); }
+  const data = parsed.value;
   const shots = Array.isArray(data) ? data : (data.shots || data.data || data.script || []);
-  if (!Array.isArray(shots)) return toast('需要顶层 shots 数组', true);
+  if (!Array.isArray(shots) || !shots.length) {
+    return toast('没找到分镜：顶层需要 { "shots": [ ... ] } 这样的数组', true);
+  }
   try {
     const r = await api(`/api/project/${S.project.id}/import-script`, { method: 'POST', body: { shots, mode } });
     S.project = r.project;
-    closeModal();
     renderWork();
-    toast(`已导入 ${r.created} 镜` + (r.errors && r.errors.length ? `（${r.errors.length} 条跳过）` : ''));
+    const tips = parsed.notes.slice();
+    if (r.errors && r.errors.length) tips.push(r.errors.length + ' 条记录格式不对，已跳过：' + r.errors.slice(0, 3).join('；'));
+    if (r.warnings && r.warnings.length) {
+      openModal('已导入 ' + r.created + ' 镜 · 有 ' + r.warnings.length + ' 处要处理', `
+        <p class="hint">分镜已经进画布了，但下面这些名字在本项目里找不到，生成时不会挂对应的参考图：</p>
+        <ul style="margin:6px 0 10px 18px;line-height:1.75">
+          ${r.warnings.map((w) => `<li>${esc(w)}</li>`).join('')}
+        </ul>
+        <p class="hint">处理办法：回「角色」「背景」页用<b>完全一样</b>的名字各建一个，上传参考图后，这些镜头就会自动挂上。</p>
+        <div class="row" style="margin-top:8px;justify-content:flex-end">
+          <button class="btn ghost" data-act="genclose">知道了</button>
+        </div>`);
+      return;
+    }
+    closeModal();
+    toast(`已导入 ${r.created} 镜` + (tips.length ? '（' + tips.join('；') + '）' : ''));
   } catch (e) { toast('导入失败：' + e.message, true); }
 }
 
