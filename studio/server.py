@@ -1091,14 +1091,60 @@ def build_keyframe_prompt(p: dict, shot: dict, ch: dict, anchor: str,
     return head
 
 
+def _lcs_len(a: str, b: str) -> int:
+    """最长公共子串长度：判断「坐姿 / 坐下」这种近义姿态用。"""
+    if not a or not b:
+        return 0
+    best = 0
+    prev = [0] * (len(b) + 1)
+    for i in range(1, len(a) + 1):
+        cur = [0] * (len(b) + 1)
+        for j in range(1, len(b) + 1):
+            if a[i - 1] == b[j - 1]:
+                cur[j] = prev[j - 1] + 1
+                if cur[j] > best:
+                    best = cur[j]
+        prev = cur
+    return best
+
+
+def pose_state(states: list[dict], pose: str) -> dict | None:
+    """按镜头里的姿态文字挑状态图。
+
+    用户写 @角色：光崽|姿态：坐姿|，上传的状态图却叫「坐下」，这是常态。
+    以前只做字符串相等比较，一个字对不上就静默退回定妆图，于是明明传了坐姿图，
+    关键帧和视频还是站着的。这里放宽到「完全相同 → 互相包含 → 有公共字」，取最像的那张。
+    """
+    pl = (pose or "").strip()
+    if not pl:
+        return None
+    named = [(s, (s.get("name") or "").strip()) for s in states]
+    for s, n in named:
+        if n and n.lower() == pl.lower():
+            return s
+    for s, n in named:
+        if n and (n.lower() in pl.lower() or pl.lower() in n.lower()):
+            return s
+    best, score = None, 0
+    for s, n in named:
+        if not n:
+            continue
+        k = _lcs_len(n, pl)
+        if k > score:
+            best, score = s, k
+    return best if score >= 1 else None
+
+
 def character_image_for_shot(p: dict, shot: dict, ch: dict) -> Path | None:
-    """取角色当前姿态图；没有姿态图就用定妆图。原图直接送全能参考，不做裁剪/合成。"""
+    """取本镜姿态对应的状态图；没有就用角色当前状态图，再没有用定妆图。
+    原图直接送全能参考，不做裁剪/合成。"""
     pose = ""
     m = RE_CHAR_REF.search("\n".join([shot.get("scene") or "", shot.get("prompt") or ""]))
     if m and m.group(2):
         pose = m.group(2).strip()
-    st = next((s for s in (ch.get("states") or [])
-               if s["id"] == (pose or ch.get("state")) or (s.get("name") or "").strip() == pose), None)
+    st = pose_state(ch.get("states") or [], pose) if pose else None
+    if not st:
+        st = next((s for s in (ch.get("states") or []) if s["id"] == ch.get("state")), None)
     rel = (st and st.get("file")) or ch.get("still")
     if rel and (pdir(p["id"]) / rel).is_file():
         return pdir(p["id"]) / rel
@@ -2024,9 +2070,18 @@ def run_keyframe_job(job: dict) -> None:
     if not ch:
         raise RuntimeError("项目还没有角色：先到「角色」面板添加并上传一张定妆图")
     anchor = require_strong_anchor(p, ch)
+    # 姿态优先：镜头写「坐姿」就去拿「坐下」那张状态图，否则关键帧永远是定妆图的姿势
     state_id = prm.get("state") or ch.get("state")
-    st = next((s for s in (ch.get("states") or []) if s["id"] == state_id), None)
-    img_rel = (st and st.get("file")) or ch.get("still")
+    ref_pick = character_image_for_shot(p, shot, ch)
+    img_rel = ""
+    if ref_pick is not None:
+        img_rel = str(ref_pick.relative_to(pdir(pid))).replace("\\", "/")
+        hit = next((s for s in (ch.get("states") or []) if s.get("file") == img_rel), None)
+        if hit:
+            state_id = hit["id"]
+    if not img_rel:
+        st = next((s for s in (ch.get("states") or []) if s["id"] == state_id), None)
+        img_rel = (st and st.get("file")) or ch.get("still")
     if not img_rel:
         raise RuntimeError(f"角色「{ch.get('name')}」还没有参考图，先上传定妆图或生成一张")
 
@@ -2147,7 +2202,12 @@ def worker_loop() -> None:
             job_patch(jid, status="done", elapsed=round(time.time() - t0, 1))
             job_patch(jid, phase=j.get("phase") if j.get("phase") == "完成" else "完成")
         except Exception as e:
-            job_patch(jid, status="error", error=str(e)[:1500], phase="失败",
+            msg = str(e) or e.__class__.__name__
+            # 业务错误都是我们自己写的整句中文；出现纯英文/异常类名说明是内部 bug。
+            # 至少让用户知道「不是参数写错了」，也知道下一步该做什么。
+            if not re.search(r"[\u4e00-\u9fa5]", msg):
+                msg = (f"内部错误：{msg}\n可以直接重试；反复失败请把这行和复现步骤发出来。")
+            job_patch(jid, status="error", error=msg[:1500], phase="失败",
                       elapsed=round(time.time() - t0, 1))
             if os.environ.get("STUDIO_DEBUG"):
                 traceback.print_exc()
@@ -2241,6 +2301,28 @@ def lib_url(rel: str, scope: str = "public") -> str:
     return base + comfy.urllib.parse.quote(rel)
 
 
+def lib_title(fname: str) -> str:
+    """素材显示名：去掉落盘时加的 uid 前缀和扩展名。
+    a2984c_光崽-站起.jpg → 光崽-站起。用户看到的不该是一串哈希。
+    """
+    stem = Path(fname or "").stem
+    stem = re.sub(r"^[0-9a-f]{5,8}_", "", stem, flags=re.I)
+    return (stem or Path(fname or "").name or "素材")[:40]
+
+
+def state_label(src: Path, char_name: str = "") -> str:
+    """状态图默认名字：从文件名推，光崽-坐下.jpg → 坐下。
+    先去掉角色名前缀，再去掉结尾的序号，实在推不出来才退回「状态」。
+    """
+    t = lib_title(src.name)
+    for sep in ("-", "_", "—", " "):
+        if char_name and t.startswith(char_name + sep):
+            t = t[len(char_name) + 1:]
+            break
+    t = re.sub(r"[_\-\s]*\d+$", "", t).strip(" -_·.")
+    return (t or "状态")[:12]
+
+
 def lib_meta(path: Path) -> dict:
     """按 (大小, mtime) 缓存 ffprobe 结果，避免每次刷列表都解码整段视频。"""
     st = path.stat()
@@ -2296,7 +2378,7 @@ def lib_scan(cat: str = "", q: str = "", typ: str = "",
         else:
             poster = ""
         out.append({
-            "rel": rel, "name": f.name, "cat": first, "type": kind,
+            "rel": rel, "name": f.name, "title": lib_title(f.name), "cat": first, "type": kind,
             "size": st.st_size, "mtime": int(st.st_mtime),
             "url": url, "poster": poster, "scope": scope,
             "dur": meta.get("dur", 0), "w": meta.get("w", 0), "h": meta.get("h", 0),
@@ -3463,8 +3545,19 @@ class Handler(BaseHTTPRequestHandler):
                 name = clean_name(qs.get("name", ["asset.bin"])[0], "asset.bin")
                 dest_dir = safe_child(root, cat) if cat else root
                 dest_dir.mkdir(parents=True, exist_ok=True)
-                dest = dest_dir / f"{uid('a', 5)}_{name}"
                 n = int(self.headers.get("Content-Length") or 0)
+                # 同名同大小就是同一个素材：重复上传直接复用，别把库堆成一堆副本
+                # （手机相册和电脑经常传同一张图，用户不该为此手动清理）
+                for old in dest_dir.glob(f"*_{name}"):
+                    try:
+                        if old.is_file() and old.stat().st_size == n:
+                            rel = lib_rel(old, root)
+                            return self.json_out({"ok": True, "rel": rel, "url": lib_url(rel, scope),
+                                                  "scope": scope, "cats": lib_categories(root),
+                                                  "reused": True})
+                    except OSError:
+                        continue
+                dest = dest_dir / f"{uid('a', 5)}_{name}"
                 with open(dest, "wb") as f:
                     left = n
                     while left > 0:
@@ -3615,7 +3708,7 @@ class Handler(BaseHTTPRequestHandler):
                     ch = next((c for c in chars if c["id"] == cid), None)
                     if not ch:
                         return self.err("角色不存在", 404)
-                    st = ensure_char_state(ch, rel, body.get("state_name"))
+                    st = ensure_char_state(ch, rel, body.get("state_name") or state_label(src, ch.get("name") or ""))
                     return self.json_out({"ok": True, "file": rel, "state": st,
                                           "character": ch, "project": psave(p)})
                 if target == "bg":
@@ -3930,12 +4023,18 @@ class Handler(BaseHTTPRequestHandler):
             if left >= 0 and len(ids) > left:
                 return self.err(f"剩余生成次数不够：这次要 {len(ids)} 次，只剩 {left} 次")
             prm = ext_gen_params(body)
+            explicit_omni = "use_omni_ref" in prm
             created = []
             qmap = {}
             for sid in ids:
                 shot = find_shot(p, sid)
+                sp = dict(prm)
+                # 调用方没明确指定时逐镜判断：这一镜已经有首帧（关键帧 / 手动上传 / 末帧接力），
+                # 就不要再开全能参考——否则辛苦做的关键帧会被绕开，角色和场景又对不上。
+                if not explicit_omni:
+                    sp["use_omni_ref"] = not bool((shot.get("first_frame") or "").strip())
                 created.append(job_new("take", f"{p['name']} · {shot['title']}",
-                                       pid, {"shot": sid, **prm}, est=300, user=uname))
+                                       pid, {"shot": sid, **sp}, est=300, user=uname))
             qmap = {x["id"]: x for x in queue_stats(fresh=True)["items"]}
             created = [job_view(j, qmap) for j in created]
             return self.json_out({"ok": True, "jobs": created})

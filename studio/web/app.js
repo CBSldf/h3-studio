@@ -1880,8 +1880,9 @@ async function batchAll() {
   if (!ids.length) return toast('所有镜头都有片子了');
   try {
     const prefs = GEN_PREF || {};
-    const extra = { quality: prefs.quality || 'native', lora: prefs.lora || 'none',
-      duration: prefs.duration || 5, steps: prefs.steps || 8, use_omni_ref: prefs.omni !== false };
+    // 时长不传：分镜里每镜写的 duration 才是准的，统一改成 5 秒会把故事节奏打乱。
+    // 全能参考也不传：后端按镜判断，有首帧的镜头走 I2VA，没首帧的才走全能参考。
+    const extra = { quality: prefs.quality || 'native', lora: prefs.lora || 'none', steps: prefs.steps || 8 };
     if (prefs.lora && prefs.lora !== 'none' && prefs.loraStrength) extra.lora_strength = prefs.loraStrength;
     const r = await api(`/api/project/${S.project.id}/queue`, { method: 'POST', body: { shots: ids, ...extra } });
     const jobs = r.jobs || [];
@@ -2558,7 +2559,7 @@ function renderLibrary() {
   if (prog) prog.hidden = !LIB.loading;
   const pend = (LIB.pending || []).map((p) => `<div class="lib-item pending" title="正在上传 ${esc(p.name)}">
       <div class="lib-thumb"><img src="${p.url}" alt="" draggable="false"><span class="lib-type">上传中</span></div>
-      <b>${esc(p.name)}</b>
+      <b>${esc(baseName(p.name))}</b>
       <small>${p.scope === 'public' ? '公共库' : '我的库'} · ${esc(p.cat || '未分类')}</small>
     </div>`).join('');
   if (!LIB.items.length && (LIB.loading || pend)) {
@@ -2600,7 +2601,7 @@ function libCard(it) {
         <span class="lib-type">${TYPE_LABEL[it.type] || it.type}</span>
         ${it.dur ? `<span class="lib-dur">${clock(it.dur)}</span>` : ''}
       </div>
-      <b>${esc(it.name)}</b>
+      <b>${esc(libTitle(it))}</b>
       <small>${esc(it.cat || '未分类')} · ${sizeLabel(it.size)}</small>
     </button>`;
 }
@@ -2616,7 +2617,7 @@ function previewAsset(rel) {
   else if (it.type === 'image') view.innerHTML = `<img src="${it.url}" alt="" draggable="true" data-asset-rel="${esc(it.rel)}" title="可以直接拖到画布节点上">`;
   else if (it.type === 'audio') view.innerHTML = `<audio src="${it.url}" controls></audio>`;
   else view.innerHTML = '<div class="dim" style="padding:30px">这个格式没法预览，可以直接下载</div>';
-  $('#assetMeta').innerHTML = `<b>${esc(it.name)}</b>
+  $('#assetMeta').innerHTML = `<b>${esc(libTitle(it))}</b>
     <span>${esc(it.cat || '未分类')} · ${TYPE_LABEL[it.type] || it.type} · ${sizeLabel(it.size)}${it.dur ? ` · ${clock(it.dur)}` : ''}</span>`;
   const hasShot = !!(S.project && (S.project.shots || []).length);
   const hasChar = !!(S.project && (S.project.characters || []).length);
@@ -2732,6 +2733,12 @@ function scriptRefName(kind) {
   return '';
 }
 
+function libTitle(it) {
+  // 素材显示名：优先用服务端去掉哈希前缀后的 title，兜底才用文件名
+  if (!it) return '';
+  return it.title || baseName(it.name) || it.name || '';
+}
+
 function baseName(name) {
   return String(name || '').replace(/\.[^.]+$/, '').slice(0, 24);
 }
@@ -2749,15 +2756,16 @@ async function libApply(target, rel, extra) {
   if (target === 'still' || target === 'state') {
     const ch = (S.project.characters || [])[0];
     if (ch) body.cid = ch.id;
-    else body.name = scriptRefName('char') || baseName(it.name) || '主角';
+    else body.name = scriptRefName('char') || libTitle(it) || '主角';
     if (target === 'still' && !body.state_name) body.state_name = '定妆';
   }
-  if (target === 'bg') body.name = scriptRefName('bg') || baseName(it.name) || '背景';
+  if (target === 'bg') body.name = scriptRefName('bg') || libTitle(it) || '背景';
   try {
     const r = await api('/api/library/use', { method: 'POST', body });
     S.project = r.project || (await api('/api/project/' + S.project.id)).project;
     renderWork();
     closeAssetModal();
+    closeModal();   // 操作面板本身也要收掉，否则点了「设为定妆图」界面没变化，像没生效
     const msg = { frame: '已设为首帧', still: '已设为定妆图', state: '已加为状态图', bg: '已设为背景' }[target] || '已应用';
     let hint = target === 'bg' ? `：${r.background ? r.background.name : body.name}` : '';
     if (r.character) {
@@ -2786,11 +2794,11 @@ function assetSheet(rel) {
     <div class="asheet">
       <div class="asheet-top">
         ${isImg ? `<img src="${it.url}" alt="">` : `<span class="asheet-ph">${it.type === 'audio' ? '♪' : '▣'}</span>`}
-        <div><b>${esc(it.name)}</b><small>${esc(it.cat || '未分类')} · ${TYPE_LABEL[it.type] || it.type} · ${sizeLabel(it.size)}</small></div>
+        <div><b>${esc(libTitle(it))}</b><small>${esc(it.cat || '未分类')} · ${TYPE_LABEL[it.type] || it.type} · ${sizeLabel(it.size)}</small></div>
       </div>
-      ${row('libuse-still', '设为角色定妆图', hasChar ? '挂到当前角色做外貌基准' : `会新建角色「${roleName || baseName(it.name)}」`, !isImg)}
+      ${row('libuse-still', '设为角色定妆图', hasChar ? '挂到当前角色做外貌基准' : `会新建角色「${roleName || libTitle(it)}」`, !isImg)}
       ${row('libuse-state', '加为角色状态图', '三视图 / 质感参考，不动定妆图', !isImg || !hasChar)}
-      ${row('libuse-bg', '设为背景', `会新建背景「${bgName || baseName(it.name)}」`, !isImg)}
+      ${row('libuse-bg', '设为背景', `会新建背景「${bgName || libTitle(it)}」`, !isImg)}
       ${row('libuse-frame', '设为当前镜首帧', hasShot ? 'I2VA 从这张图起手' : '先加一个镜头', !isImg || !hasShot)}
       <div class="asheet-acts">
         <button class="btn sm ghost" data-act="libitem" data-rel="${esc(it.rel)}">看大图</button>
@@ -3240,6 +3248,14 @@ function bindCanvasUI() {
     S.canvas.zoom = 1; S.canvas.panX = 0; S.canvas.panY = 0; applyWorld();
   });
   document.addEventListener('keydown', (e) => {
+    // Esc 先关最上面那层浮层：手机上顺手，桌面上也是肌肉记忆，什么都不做会让人以为卡死
+    if (e.key === 'Escape') {
+      const m = $('#genModal');
+      if (m && !m.hidden) { closeModal(); return; }
+      if (S.drawer) { S.drawer = false; renderWork(); return; }
+      closePhoneSheet();
+      return;
+    }
     if (S.editing) return;
     const meta = e.metaKey || e.ctrlKey;
     const k = e.key.toLowerCase();
