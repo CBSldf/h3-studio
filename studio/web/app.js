@@ -17,6 +17,8 @@ const S = {
   jobSig: '',
   takesSig: '',
   lastFetch: 0,
+  stageHtml: '',      // #stage 当前渲染出的 HTML，内容没变就不重写（保住正在播的视频）
+  stageHtmlKey: '',   // 上面那份 HTML 属于哪个阶段
   timer: null,
   counts: {},
   canvas: { pos: null, zoom: 1, panX: 0, panY: 0 },
@@ -379,6 +381,7 @@ async function openProject(id, stage) {
     S.fix = { mode: 'window', t1: 0, t2: 2, keepAudio: false, note: '', take: null };
     S.stage = stage || 'script';
     S.drawer = !!stage;
+    S.stageHtml = ''; S.stageHtmlKey = '';   // 换工程：允许整块重绘
     S.canvas = { pos: storedLayout(), zoom: 1, panX: 0, panY: 0 };
     resetHistory();
     applyPrefs();
@@ -591,6 +594,53 @@ function renderCenter() {
   if (wires) wires.hidden = empty;
 }
 
+/* ── 重绘时保住视频 ────────────────────────────────────────────────
+   后台每 2 秒轮询一次状态，队列在跑时 3.5 秒就会重新拉项目并重写 #stage。
+   innerHTML 一重写，<video> 就是新元素，浏览器只能从 0 秒重新加载——
+   表现就是「放着放着又从头开始」。这里做两件事：
+   1) 阶段内容没变就完全不重写（绝大多数轮询都属于这种）；
+   2) 真要重写时，把在播视频的进度 / 播放状态接回去。                */
+const vidKey = (v) => v.getAttribute('src') || '';
+
+function snapVideos(root) {
+  return $$('video', root).map((v) => ({
+    src: vidKey(v), t: v.currentTime || 0, paused: v.paused,
+    muted: v.muted, vol: v.volume, rate: v.playbackRate || 1,
+  })).filter((x) => x.src);
+}
+
+function restoreVideos(snaps, root) {
+  if (!snaps.length) return;
+  $$('video', root).forEach((v) => {
+    const s = snaps.find((x) => x.src === vidKey(v));
+    if (!s) return;
+    const resume = () => {
+      v.muted = s.muted;
+      v.volume = s.vol;
+      v.playbackRate = s.rate;
+      if (s.t > 0.05) { try { v.currentTime = s.t; } catch (e) { /* 元数据没到就放弃这次 */ } }
+      if (!s.paused) v.play().catch(() => {});
+    };
+    if (v.readyState >= 1) resume();
+    else v.addEventListener('loadedmetadata', resume, { once: true });
+  });
+}
+
+/* 返回 true 表示 DOM 真被重写过（调用方需要重新 bind） */
+function paintStage() {
+  const stage = $('#stage');
+  if (!stage) return false;
+  const fn = { script: renderScript, cast: renderCast, board: renderBoard, line: renderLine, fix: renderFix, final: renderFinal }[S.stage];
+  const html = fn ? fn() : '';
+  if (S.stageHtmlKey === S.stage && S.stageHtml === html) return false;
+  const snaps = snapVideos(stage);
+  stage.innerHTML = html;
+  S.stageHtmlKey = S.stage;
+  S.stageHtml = html;
+  restoreVideos(snaps, stage);
+  return true;
+}
+
 function drawerSub() {
   const p = S.project;
   const c = S.counts || {};
@@ -610,9 +660,7 @@ function renderDrawer() {
   if (!S.drawer) return;
   $('#drawerTitle').textContent = `${stageNo(S.stage)} ${stageName(S.stage)}`;
   $('#drawerSub').textContent = drawerSub();
-  const fn = { script: renderScript, cast: renderCast, board: renderBoard, line: renderLine, fix: renderFix, final: renderFinal }[S.stage];
-  $('#stage').innerHTML = fn ? fn() : '';
-  bindStage();
+  if (paintStage()) bindStage();
   renderInspector();
 }
 
@@ -2973,7 +3021,7 @@ async function poll() {
       const jobs = st.jobs || [];
       const sig = jobs.map((j) => j.id + j.status).join('|');
       const active = jobs.some((j) => j.status === 'running' || j.status === 'queued');
-      if (S.drawer && S.stage === 'line') { const el = $('#stage'); if (el) { el.innerHTML = renderLine(); bindStage(); renderInspector(); } }
+      if (S.drawer && S.stage === 'line' && paintStage()) { bindStage(); renderInspector(); }
       const changed = sig !== S.jobSig;
       const stale = Date.now() - S.lastFetch > (active ? 3500 : 9000);
       if (changed) { computeCounts(); renderNodes(); requestAnimationFrame(drawWires); }
