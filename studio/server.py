@@ -912,9 +912,9 @@ def require_strong_anchor(p: dict, ch: dict) -> str:
     a = (ch.get("anchor") or "").strip()
     if len(a) < 30:
         raise RuntimeError(
-            f"角色「{ch.get('name')}」的外貌锚点只有 {len(a)} 字，无法锁定身份。"
-            "请在「角色」页把 anchor 写满 80 字以上：脸型/五官/发型发色/服装配色/标志配饰/体型，"
-            "缺一不可。背影图尤其要把正面特征写全。"
+            f"角色「{ch.get('name')}」的外貌锚点只有 {len(a)} 字（至少要 30 字）。"
+            "去「② 角色」把脸型/五官/发型发色/服装配色/标志配饰/体型各写一句，"
+            "写满 80 字最稳；背影图也要把正面特征写全。"
         )
     return a
 
@@ -1774,9 +1774,19 @@ def run_shot_job(job: dict, kind: str) -> None:
                 canvas.save(dst)
                 return dst
 
+            # ⓪ 本镜显式首帧（关键帧 / 手动上传 / 末帧接力）：用户点过「关键帧」就得从它起手，
+            #    不能被下面的「角色+场景自动合成」顶掉，否则关键帧白生成。
+            if frame_path is None and prm.get("use_first_frame", True):
+                ff_ref = (shot.get("first_frame") or "").strip()
+                if ff_ref and (pdir(pid) / ff_ref).is_file():
+                    job_patch(job["id"], phase="用本镜首帧起手", progress=3)
+                    frame_path = prep(pdir(pid) / ff_ref, "manual")
+                    frame_kind = "manual"
+
             # ① 人物镜：token 点名的角色优先（仅全能参考不可用时才做裁剪合成兜底）
             ch = None
-            cands = [c for c in (p.get("characters") or []) if (c.get("name") or "").strip() in refs["characters"]]
+            cands = [] if frame_path is not None else [
+                c for c in (p.get("characters") or []) if (c.get("name") or "").strip() in refs["characters"]]
             if cands:
                 ch = cands[0]
                 img = character_image_for_shot(p, shot, ch)
@@ -2517,15 +2527,19 @@ class Handler(BaseHTTPRequestHandler):
 
     def json_out(self, obj, code=200, cookies=None):
         body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
-        self.send_response(code)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
-        for c in cookies or []:
-            self.send_header("Set-Cookie", c)
-        self._cors()
-        self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            for c in cookies or []:
+                self.send_header("Set-Cookie", c)
+            self._cors()
+            self.end_headers()
+            self.wfile.write(body)
+        except (ConnectionAbortedError, ConnectionResetError, BrokenPipeError):
+            # 浏览器刷新 / 关页 / 切节点时会硬断连接，不是服务端故障，别刷 Traceback
+            self.close_connection = True
 
     def err(self, msg, code=400):
         self.json_out({"ok": False, "error": str(msg)}, code)
@@ -2701,6 +2715,8 @@ class Handler(BaseHTTPRequestHandler):
                 rel = comfy.urllib.parse.unquote("/".join(parts[1:]))
                 return self.send_file(safe_child(PENDING, rel))
             return self.err("not found", 404)
+        except (ConnectionAbortedError, ConnectionResetError, BrokenPipeError):
+            self.close_connection = True
         except PermissionError as e:
             return self.err(e, 403)
         except Exception as e:
@@ -3227,6 +3243,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.route_mutate(method, parts, qs)
         except KeyError as e:
             return self.err(str(e), 404)
+        except (ConnectionAbortedError, ConnectionResetError, BrokenPipeError):
+            self.close_connection = True
         except PermissionError as e:
             return self.err(e, 403)
         except Exception as e:
@@ -3549,7 +3567,7 @@ class Handler(BaseHTTPRequestHandler):
                 if not can_access_project(p, me):
                     return self.err("无权访问这个画布", 403)
                 target = body.get("target") or "upload"
-                if target in ("frame", "still") and lib_kind(src) == "video":
+                if target in ("frame", "still", "bg", "state") and lib_kind(src) == "video":
                     # 首帧 / 定妆图只吃图片：视频资产先抽一帧再挂上去
                     info = probe(src)
                     frame_dir = pdir(pid) / "frames"
@@ -3585,6 +3603,33 @@ class Handler(BaseHTTPRequestHandler):
                     ch["state"] = st["id"]
                     return self.json_out({"ok": True, "file": rel, "state": st,
                                           "character": ch, "project": psave(p)})
+                if target == "state":
+                    # 只往角色身上加一张状态图，不动定妆图（三视图 / 黏土质感这类参考）
+                    chars = p.get("characters") or []
+                    if not chars:
+                        ch = {"id": uid("c", 5), "name": body.get("name") or "主角",
+                              "anchor": "", "still": None, "states": [], "state": None}
+                        chars.append(ch)
+                        p["characters"] = chars
+                    cid = body.get("cid") or chars[0]["id"]
+                    ch = next((c for c in chars if c["id"] == cid), None)
+                    if not ch:
+                        return self.err("角色不存在", 404)
+                    st = ensure_char_state(ch, rel, body.get("state_name"))
+                    return self.json_out({"ok": True, "file": rel, "state": st,
+                                          "character": ch, "project": psave(p)})
+                if target == "bg":
+                    # 库里挑一张图当背景：同名就换图，不重复建
+                    name = (body.get("name") or "").strip() or src.stem
+                    bgs = p.setdefault("backgrounds", [])
+                    b = next((x for x in bgs if (x.get("name") or "").strip() == name), None)
+                    if b is None:
+                        b = {"id": uid("bg", 5), "name": name, "desc": "", "file": rel}
+                        bgs.append(b)
+                    else:
+                        b["file"] = rel
+                    return self.json_out({"ok": True, "file": rel, "background": b,
+                                          "project": psave(p)})
                 if target == "take":
                     shots = p.get("shots") or []
                     if not shots:

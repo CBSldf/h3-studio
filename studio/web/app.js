@@ -7,6 +7,7 @@ const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '
 
 const S = {
   state: null,
+  lpBlock: 0,
   project: null,
   stage: 'script',
   drawer: false,
@@ -437,9 +438,12 @@ function layoutKey() { return 'h3.layout.' + ((S.project && S.project.id) || 'no
 
 function defaultLayout() {
   const pos = {};
+  // 手机竖屏放不下三列：两列三行，缩到 45% 也不会左右切掉节点
+  const narrow = (window.innerWidth || 1200) < 720;
   STAGES.forEach(([k], i) => {
-    const col = i % 3, row = Math.floor(i / 3);
-    pos[k] = { x: 140 + col * 336, y: 130 + row * 262 };
+    const cols = narrow ? 2 : 3;
+    const col = i % cols, row = Math.floor(i / cols);
+    pos[k] = { x: (narrow ? 215 : 140) + col * (narrow ? 300 : 336), y: 130 + row * (narrow ? 236 : 262) };
   });
   return pos;
 }
@@ -718,7 +722,8 @@ function fitView() {
   if (!isFinite(minX) || maxX <= minX || maxY <= minY) return;
   const c = canvas.getBoundingClientRect();
   const pad = 90;
-  const z = Math.max(0.45, Math.min(1.25, Math.min((c.width - pad * 2) / (maxX - minX), (c.height - pad * 2) / (maxY - minY))));
+  const minZ = c.width < 620 ? 0.28 : 0.45;   // 手机屏幕窄，45% 兜不住六张卡
+  const z = Math.max(minZ, Math.min(1.25, Math.min((c.width - pad * 2) / (maxX - minX), (c.height - pad * 2) / (maxY - minY))));
   S.canvas.zoom = z;
   S.canvas.panX = (c.width - (maxX - minX) * z) / 2 - minX * z;
   S.canvas.panY = (c.height - (maxY - minY) * z) / 2 - minY * z;
@@ -1099,6 +1104,8 @@ function castStatesHtml(c) {
   if (!states.length) {
     return '<div class="cast-state-add">拖图到「② 角色」节点<br>添加第一个状态</div>';
   }
+  // 老数据里「状态 1」其实就是定妆图本身，显示成「定妆」更好认
+  const label = (s) => ((s.file === c.still && /^状态\s*\d+$/.test(s.name || '')) ? '定妆' : (s.name || '状态'));
   const pid = S.project.id;
   const cur = states.find((s) => s.id === c.state) || states[0];
   const groups = {};
@@ -1115,7 +1122,7 @@ function castStatesHtml(c) {
     <div class="cast-now-side">
       <select class="input cast-state-pick" data-cid="${c.id}" title="按动作分类选当前状态">
         ${Object.entries(groups).map(([g, list]) => `<optgroup label="${esc(g)}（${list.length}）">
-          ${list.map((s) => `<option value="${s.id}" ${s.id === (c.state || cur.id) ? 'selected' : ''}>${esc(s.name)}</option>`).join('')}
+          ${list.map((s) => `<option value="${s.id}" ${s.id === (c.state || cur.id) ? 'selected' : ''}>${esc(label(s))}</option>`).join('')}
         </optgroup>`).join('')}
       </select>
       <div class="hint">${states.length} 个状态 · ${Object.keys(groups).length} 类动作</div>
@@ -1136,6 +1143,12 @@ function castStatesHtml(c) {
   </div>`;
 }
 
+function anchorHintHtml(text) {
+  const n = (text || '').trim().length;
+  if (n >= 30) return `<span class="ok">外貌锚点 ${n} 字 · 够用${n < 80 ? '（想更稳可以补到 80+）' : ''}</span>`;
+  return `<span class="bad">外貌锚点 ${n}/30 字 · 不填关键帧和视频都会被拒（脸型/发型/服装/配饰/体型各写一点）</span>`;
+}
+
 function castCard(c) {
   const firstId = (S.project.characters || [])[0]?.id;
   const isActive = S.project.active_character ? S.project.active_character === c.id : firstId === c.id;
@@ -1145,6 +1158,7 @@ function castCard(c) {
     <div class="cast-body">
       <input class="input" data-cf="name" value="${esc(c.name)}" placeholder="角色名">
       <textarea class="textarea" data-cf="anchor" rows="3" placeholder="外貌锚点：圆胖体型、奶白肚皮、黑豆眼、嘴角下垂、戴橙色小鱼围巾">${esc(c.anchor)}</textarea>
+      <div class="anchor-hint" data-anchor-hint>${anchorHintHtml(c.anchor)}</div>
       ${castStatesHtml(c)}
       <div class="row">
         <button class="btn sm ${isActive ? 'primary' : 'ghost'}" data-act="setactive" data-cid="${c.id}" title="主角的外貌锚点会自动注入每条提示词，并用于生成关键帧">${isActive ? '主角中' : '设为主角'}</button>
@@ -1580,7 +1594,22 @@ function bindStage() {
     el.addEventListener('input', () => {
       const host = el.closest('[data-cid]');
       if (!host) return;
-      api(`/api/project/${S.project.id}/character/${host.dataset.cid}`, { method: 'PATCH', body: { [el.dataset.cf]: el.value } }).catch(() => {});
+      // 先同步到本地状态：PATCH 只落盘，S.project 不跟着改的话，
+      // 紧接着点「关键帧 / 生成」读到的还是旧值（锚点 0 字会被守卫拦住）
+      const cast = (S.project.characters || []).find((x) => x.id === host.dataset.cid);
+      if (cast) cast[el.dataset.cf] = el.value;
+      if (el.dataset.cf === 'anchor') {
+        const box = host.querySelector('[data-anchor-hint]');
+        if (box) box.innerHTML = anchorHintHtml(el.value);
+      }
+      // 锚点一敲就是上百字，逐字 PATCH 会打出一串请求，还可能乱序覆盖；攒 400ms 再存
+      const key = el.dataset.cf + ':' + host.dataset.cid;
+      clearTimeout(cfTimers[key]);
+      cfTimers[key] = setTimeout(() => {
+        api(`/api/project/${S.project.id}/character/${host.dataset.cid}`, { method: 'PATCH', body: { [el.dataset.cf]: el.value } })
+          .then(() => flashSave())
+          .catch(() => {});
+      }, 400);
     });
   });
   $$('#stage .cast-state-pick').forEach((sel) => sel.addEventListener('change', () => {
@@ -1742,15 +1771,35 @@ function onAction(e, el) {
   if (act === 'libupload') return libUploadPick();
   if (act === 'libmkdir') return libMkdir();
   if (act === 'libingest') return libIngest();
-  if (act === 'libapply') return libApply(el.dataset.target);
+  if (act === 'libapply') {
+    const t = el.dataset.target;
+    if (t === 'state') {
+      const nm = prompt('状态图名字（剧本里用 姿态：名字 引用，可留空）', '');
+      if (nm === null) return;
+      return libApply('state', null, { state_name: nm.trim() });
+    }
+    return libApply(t);
+  }
+  if (act === 'libuse-still') return libApply('still', el.dataset.rel);
+  if (act === 'libuse-frame') return libApply('frame', el.dataset.rel);
+  if (act === 'libuse-bg') return libApply('bg', el.dataset.rel);
+  if (act === 'libuse-state') {
+    const nm = prompt('状态图名字（剧本里用 姿态：名字 引用，可留空）', '');
+    if (nm === null) return;
+    return libApply('state', el.dataset.rel, { state_name: nm.trim() });
+  }
   if (act === 'libmove') return libMove();
   if (act === 'libdel') return libDelete();
   if (act === 'libstash') return stashTake(sid, el.dataset.take);
-  if (act === 'libitem') return previewAsset(el.dataset.rel);
+  if (act === 'libitem') {
+    if (S.lpBlock && Date.now() < S.lpBlock) return;   // 长按刚弹过面板，别又跳预览
+    return previewAsset(el.dataset.rel);
+  }
 }
 
 /* ───────────────────────────── 数据操作 ───────────────────────────── */
 const saveTimers = {};
+const cfTimers = {};
 function flashSave(text = '已保存') {
   const el = $('#saveHint');
   if (el) {
@@ -1810,6 +1859,7 @@ async function moveShot(sid, delta) {
 }
 
 async function genShot(sid, extra = {}) {
+  if (!anchorGuard()) return;
   try {
     const r = await api(`/api/project/${S.project.id}/shot/${sid}/gen`, { method: 'POST', body: extra });
     toast(queueToast(r.job));
@@ -1873,6 +1923,10 @@ async function showGenModal(sid) {
   const qSel = GEN_PREF.quality || 'native';
   const lSel = GEN_PREF.lora || 'none';
   const dur = GEN_PREF.duration || shot.duration || 5;
+  // 已经有首帧（关键帧 / 接力帧）时默认走 I2VA，从这张图起手；
+  // 之前会把上次勾过的「全能参考」一直记住，勾着就静默丢掉首帧，白等 80 秒
+  const hasFF = !!shot.first_frame;
+  const omniOn = hasFF ? false : !!GEN_PREF.omni;
   const idx = (p.shots || []).findIndex((s) => s.id === shot.id) + 1;
   const shotNo = 'S' + String(idx).padStart(2, '0');
 
@@ -1918,9 +1972,10 @@ async function showGenModal(sid) {
           <input class="input" id="genSeed" placeholder="留空 = 随机" value="${esc(GEN_PREF.seed ?? '')}">
         </label>
       </div>
-      <label class="gen-chk"><input type="checkbox" id="genOmni" ${GEN_PREF.omni ? 'checked' : ''}>
+      <label class="gen-chk"><input type="checkbox" id="genOmni" ${omniOn ? 'checked' : ''}>
         用全能参考（角色图 / 场景图分别作为参考图送入 H3）</label>
       <div class="hint" id="genHint" style="margin-top:6px">正在读取本镜会用到哪些参考图…</div>
+      ${hasFF ? '<div class="hint" style="color:#f2b968">本镜已有首帧：默认从这张关键帧起手（I2VA），勾上面「全能参考」会忽略首帧。</div>' : ''}
     </div>
 
     <div class="row" style="margin-top:12px;justify-content:flex-end">
@@ -1941,18 +1996,36 @@ async function showGenModal(sid) {
   if (str) str.addEventListener('input', () => { $('#genStrVal').textContent = str.value; });
 
   // 本镜实际会送哪些图（角色 / 背景 / 首帧），让「开始生成」之前心里有数
-  api(`/api/project/${p.id}/shot/${shot.id}/prompt-preview`).then((r) => {
+  let genPreview = null;
+  const renderGenHint = () => {
     const el = $('#genHint');
     if (!el) return;
+    const r = genPreview;
+    if (!r) return;
     const refs = (r.refs && r.refs.omni) || [];
-    if (refs.length) {
-      el.innerHTML = `本镜会送 <b>${refs.length}</b> 张参考图：` +
-        refs.map((x) => esc(x.label || x.role || '')).join('、') + '（全能参考模式）';
-    } else if (r.refs && r.refs.first_frame_url) {
-      el.innerHTML = `本镜用首帧锚定：<img src="${esc(r.refs.first_frame_url)}" style="height:44px;vertical-align:middle;border-radius:6px">`;
+    const ff = (r.refs && r.refs.first_frame_url) || '';
+    const on = !!$('#genOmni')?.checked;
+    const names = refs.map((x) => esc(x.label || x.role || '')).join('、');
+    if (on) {
+      el.innerHTML = refs.length
+        ? `全能参考：送 <b>${refs.length}</b> 张图（${names}），首帧不参与`
+        : '全能参考：本镜没有可送的参考图';
+      return;
+    }
+    if (ff) {
+      el.innerHTML = `从首帧起手（I2VA）：<img src="${esc(ff)}" style="height:44px;vertical-align:middle;border-radius:6px">`;
+    } else if (refs.length) {
+      el.innerHTML = refs.length === 1
+        ? `本镜没有首帧，会用「${names}」当起手画面`
+        : `本镜没有首帧，会先把角色放进场景合成一张（${names}）`;
     } else {
       el.textContent = '本镜没有参考图，纯文字生成，角色一致性会差一些。';
     }
+  };
+  $('#genOmni')?.addEventListener('change', renderGenHint);
+  api(`/api/project/${p.id}/shot/${shot.id}/prompt-preview`).then((r) => {
+    genPreview = r;
+    renderGenHint();
   }).catch(() => {
     const el = $('#genHint');
     if (el) el.textContent = '参考图信息读取失败，不影响生成。';
@@ -2071,7 +2144,43 @@ async function doImport() {
   } catch (e) { toast('导入失败：' + e.message, true); }
 }
 
+/* 外貌锚点守卫：没锚点就出片，模型只能自由发挥，人物必然变脸。
+   以前要等任务跑失败才看到报错，这里提前拦住并把人送到填写处。 */
+function activeCast() {
+  const cs = (S.project && S.project.characters) || [];
+  if (!cs.length) return null;
+  return cs.find((c) => c.id === S.project.active_character) || cs.find((c) => c.still) || cs[0];
+}
+
+function anchorGuard() {
+  const ch = activeCast();
+  if (!ch) {
+    toast('先到「② 角色」放一张定妆图，再生成', true);
+    S.stage = 'cast'; S.drawer = true; renderWork();
+    return false;
+  }
+  const n = (ch.anchor || '').trim().length;
+  if (n < 30) {
+    toast(`「${ch.name}」的外貌锚点只有 ${n} 字（至少 30，建议 80）：补上才能锁住长相，已打开角色页`, true);
+    S.stage = 'cast'; S.drawer = true; renderWork();
+    setTimeout(() => {
+      const t = document.querySelector('#stage textarea[data-cf="anchor"]');
+      if (t) { t.scrollIntoView({ block: 'center', behavior: 'smooth' }); t.focus(); }
+    }, 350);
+    return false;
+  }
+  return true;
+}
+
 async function keyframeShot(sid, extra = {}) {
+  if (!anchorGuard()) return;
+  // 剧本里写「深海女仆」这种画面文字，模型只会画成乱码，提前说一声
+  const shot = (S.project.shots || []).find((s) => s.id === sid);
+  const lit = shot ? ((shot.scene || '').match(/[「“"][^」”"]*[\u4e00-\u9fa5][^」”"]*[」”"]/) || [])[0] : '';
+  if (lit && !S.txtWarned) {
+    S.txtWarned = true;
+    toast(`剧本里的 ${lit.slice(0, 10)} 是画面文字，模型会画成乱码：建议删掉，成片后再贴标题`);
+  }
   try {
     await api(`/api/project/${S.project.id}/shot/${sid}/keyframe`, { method: 'POST', body: extra });
     toast('关键帧任务已入队，去「产线」看进度');
@@ -2080,6 +2189,7 @@ async function keyframeShot(sid, extra = {}) {
 }
 
 async function batchKeyframes() {
+  if (!anchorGuard()) return;
   const ids = (S.project.shots || []).filter((s) => !s.first_frame).map((s) => s.id);
   if (!ids.length) return toast('所有镜头都已有首帧/关键帧');
   try {
@@ -2430,7 +2540,7 @@ function renderLibrary() {
   if (title) title.textContent = pub ? '公共资产库' : '我的资产库';
   $$('#libScope button').forEach((b) => b.classList.toggle('on', b.dataset.scope === LIB.scope));
   const upBtn = $('[data-act="libupload"]');
-  if (upBtn) upBtn.textContent = pub ? '上传（管理员）' : '上传';
+  if (upBtn) upBtn.textContent = pub ? '从本地导入（管理员）' : '从本地导入';
   if (upBtn) upBtn.hidden = pub && !LIB.canEdit;
   const mkBtn = $('[data-act="libmkdir"]');
   if (mkBtn) mkBtn.hidden = pub && !LIB.canEdit;
@@ -2473,8 +2583,9 @@ function renderLibrary() {
       : `<div class="lib-empty">${pub ? '公共资产库还没有素材。' : '你的私有资产库还是空的。'}
           <br><span class="lib-diag">${LIB.cats.length} 类 · 0 个素材${LIB.root ? ` · ${esc(LIB.root)}` : ''}</span>
           <br><br>${pub ? '别人的素材经管理员审核通过后会出现在这里。'
-            : '点上方「上传」，或在项目里点「入库」把成片收进来；想共享给所有人就点素材里的「提交到公共库」。'}
-          <br><button class="btn sm ghost" data-act="librefresh">重新读取</button></div>`;
+            : '点上方「从本地导入」把手机相册 / 电脑里的图传上来，或在项目里点「入库」把成片收进来；想共享给所有人就点素材里的「提交到公共库」。'}
+          <br><button class="btn sm primary" data-act="libupload">从本地导入</button>
+          <button class="btn sm ghost" data-act="librefresh">重新读取</button></div>`;
     return;
   }
   grid.innerHTML = pend + LIB.items.map(libCard).join('');
@@ -2510,9 +2621,12 @@ function previewAsset(rel) {
   const hasShot = !!(S.project && (S.project.shots || []).length);
   const hasChar = !!(S.project && (S.project.characters || []).length);
   const mine = LIB.scope !== 'public';
+  const isImg = it.type === 'image';
   const acts = [
     `<button class="btn sm primary" data-act="libapply" data-target="frame" ${hasShot ? '' : 'disabled'}>设为首帧</button>`,
-    `<button class="btn sm ghost" data-act="libapply" data-target="still" ${hasChar ? '' : 'disabled'}>设为定妆图</button>`,
+    `<button class="btn sm ghost" data-act="libapply" data-target="still" ${isImg ? '' : 'disabled'}>设为定妆图</button>`,
+    `<button class="btn sm ghost" data-act="libapply" data-target="state" ${isImg && hasChar ? '' : 'disabled'}>加为状态</button>`,
+    `<button class="btn sm ghost" data-act="libapply" data-target="bg" ${isImg ? '' : 'disabled'}>设为背景</button>`,
     `<a class="btn sm ghost" href="${it.url}" download="${esc(it.name)}" style="text-decoration:none">下载</a>`,
   ];
   if (mine) {
@@ -2607,28 +2721,83 @@ async function libIngest() {
   } catch (e) { toast(e.message, true); }
 }
 
-async function libApply(target) {
-  const it = LIB.sel;
+function scriptRefName(kind) {
+  // 从当前剧本里读第一个 @角色 / @背景 名字，新建素材时直接用它，免得名字对不上
+  const shots = (S.project && S.project.shots) || [];
+  const re = kind === 'bg' ? /@背景[：:]\s*([^|@\n]+)/ : /@角色[：:]\s*([^|@\n]+)/;
+  for (const s of shots) {
+    const m = re.exec(s.scene || '');
+    if (m && m[1].trim()) return m[1].trim();
+  }
+  return '';
+}
+
+function baseName(name) {
+  return String(name || '').replace(/\.[^.]+$/, '').slice(0, 24);
+}
+
+async function libApply(target, rel, extra) {
+  const it = rel ? (LIB.items || []).find((x) => x.rel === rel) : LIB.sel;
   if (!it) return;
   if (!S.project) return toast('先打开一张画布', true);
-  const body = { rel: it.rel, pid: S.project.id, target, scope: LIB.scope };
+  const body = { rel: it.rel, pid: S.project.id, target, scope: LIB.scope, ...(extra || {}) };
   if (target === 'frame') {
     const shot = (S.project.shots || []).find((s) => s.id === S.selShot) || (S.project.shots || [])[0];
     if (!shot) return toast('先加一个镜头', true);
     body.sid = shot.id;
   }
-  if (target === 'still') {
+  if (target === 'still' || target === 'state') {
     const ch = (S.project.characters || [])[0];
-    if (!ch) return toast('先加一个角色', true);
-    body.cid = ch.id;
+    if (ch) body.cid = ch.id;
+    else body.name = scriptRefName('char') || baseName(it.name) || '主角';
+    if (target === 'still' && !body.state_name) body.state_name = '定妆';
   }
+  if (target === 'bg') body.name = scriptRefName('bg') || baseName(it.name) || '背景';
   try {
     const r = await api('/api/library/use', { method: 'POST', body });
     S.project = r.project || (await api('/api/project/' + S.project.id)).project;
     renderWork();
     closeAssetModal();
-    toast(target === 'frame' ? '已设为首帧' : '已设为定妆图');
+    const msg = { frame: '已设为首帧', still: '已设为定妆图', state: '已加为状态图', bg: '已设为背景' }[target] || '已应用';
+    let hint = target === 'bg' ? `：${r.background ? r.background.name : body.name}` : '';
+    if (r.character) {
+      hint = `：${r.character.name}`;
+      const n = (r.character.anchor || '').trim().length;
+      if (n < 30) hint += `　⚠ 还缺外貌锚点 ${n}/30 字，去「② 角色」补上才能生成`;
+    }
+    toast(msg + hint);
   } catch (e) { toast(e.message, true); }
+}
+
+/* 素材操作面板：手机长按 / 桌面右键 / 预览页都能用，不依赖拖拽 */
+function assetSheet(rel) {
+  const it = (LIB.items || []).find((x) => x.rel === rel);
+  if (!it) return;
+  LIB.sel = it;
+  S.sheetOpenedAt = Date.now();   // 长按抬手会补一个 click，落点正好在面板上，得挡掉
+  const isImg = it.type === 'image';
+  const hasShot = !!(S.project && (S.project.shots || []).length);
+  const hasChar = !!(S.project && (S.project.characters || []).length);
+  const roleName = scriptRefName('char');
+  const bgName = scriptRefName('bg');
+  const row = (act, label, sub, dis) => `<button class="asheet-row" data-act="${act}" data-rel="${esc(it.rel)}" ${dis ? 'disabled' : ''}>
+      <b>${esc(label)}</b><small>${esc(sub)}</small></button>`;
+  openModal('这个素材怎么用', `
+    <div class="asheet">
+      <div class="asheet-top">
+        ${isImg ? `<img src="${it.url}" alt="">` : `<span class="asheet-ph">${it.type === 'audio' ? '♪' : '▣'}</span>`}
+        <div><b>${esc(it.name)}</b><small>${esc(it.cat || '未分类')} · ${TYPE_LABEL[it.type] || it.type} · ${sizeLabel(it.size)}</small></div>
+      </div>
+      ${row('libuse-still', '设为角色定妆图', hasChar ? '挂到当前角色做外貌基准' : `会新建角色「${roleName || baseName(it.name)}」`, !isImg)}
+      ${row('libuse-state', '加为角色状态图', '三视图 / 质感参考，不动定妆图', !isImg || !hasChar)}
+      ${row('libuse-bg', '设为背景', `会新建背景「${bgName || baseName(it.name)}」`, !isImg)}
+      ${row('libuse-frame', '设为当前镜首帧', hasShot ? 'I2VA 从这张图起手' : '先加一个镜头', !isImg || !hasShot)}
+      <div class="asheet-acts">
+        <button class="btn sm ghost" data-act="libitem" data-rel="${esc(it.rel)}">看大图</button>
+        ${LIB.scope === 'public' ? '' : `<a class="btn sm ghost" href="${it.url}" download="${esc(it.name)}" style="text-decoration:none">下载</a>`}
+      </div>
+      <p class="asheet-tip">手机上拖不动是正常的（触屏浏览器没有拖放），用这里选就行；电脑上也可以直接拖到画布节点。</p>
+    </div>`);
 }
 
 async function libMove() {
@@ -3164,7 +3333,55 @@ async function poll() {
 }
 
 /* ───────────────────────────── 启动 ───────────────────────────── */
+function bindLibGestures() {
+  const grid = $('#libGrid');
+  const drawer = $('#libDrawer');
+  if (!grid) return;
+  // 抽屉里统一挡掉浏览器长按菜单：手机上长按图片会弹「保存图片 / 在新标签打开」，
+  // 挡住之后长按改弹我们自己的「这个素材怎么用」面板。
+  if (drawer) drawer.addEventListener('contextmenu', (e) => e.preventDefault());
+  grid.addEventListener('contextmenu', (e) => {
+    const card = e.target.closest('.lib-item[data-rel]');
+    if (!card) return;
+    e.preventDefault();
+    S.lpBlock = Date.now() + 400;
+    assetSheet(card.dataset.rel);
+  });
+  let timer = null; let sx = 0; let sy = 0; let moved = false; let fired = false;
+  const stop = () => { clearTimeout(timer); timer = null; };
+  grid.addEventListener('touchstart', (e) => {
+    const card = e.target.closest('.lib-item[data-rel]');
+    if (!card || e.touches.length > 1) return;
+    sx = e.touches[0].clientX; sy = e.touches[0].clientY; moved = false; fired = false;
+    stop();
+    timer = setTimeout(() => {
+      if (moved) return;
+      fired = true;
+      S.lpBlock = Date.now() + 400;
+      try { if (navigator.vibrate) navigator.vibrate(15); } catch (err) { /* 桌面端没有 */ }
+      assetSheet(card.dataset.rel);
+    }, 420);
+  }, { passive: true });
+  grid.addEventListener('touchmove', (e) => {
+    if (!timer) return;
+    const t = e.touches[0];
+    if (Math.abs(t.clientX - sx) > 12 || Math.abs(t.clientY - sy) > 12) { moved = true; stop(); }
+  }, { passive: true });
+  // 长按触发后，抬手不要再生成本地 click：否则会点在新弹出的面板第一行上
+  grid.addEventListener('touchend', (e) => {
+    stop();
+    if (fired) { e.preventDefault(); fired = false; }
+  }, { passive: false });
+  grid.addEventListener('touchcancel', () => { stop(); fired = false; });
+}
+
 function bindGlobal() {
+  bindLibGestures();
+  // 面板刚弹出 420ms 内的 click 一律吞掉（长按抬手 / 右键松手都会补一个）
+  document.addEventListener('click', (e) => {
+    if (!S.sheetOpenedAt || Date.now() - S.sheetOpenedAt > 420) return;
+    if (e.target.closest('#genModal')) { e.preventDefault(); e.stopPropagation(); }
+  }, true);
   $('#sheetClose')?.addEventListener('click', closePhoneSheet);
   $('#phoneSheet')?.addEventListener('click', (e) => { if (e.target.id === 'phoneSheet') closePhoneSheet(); });
   document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closePhoneSheet(); });
