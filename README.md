@@ -4,7 +4,7 @@
 > **剧本 → 角色 → 分镜 → 产线 → 修片 → 成片** 的六步流水线。
 > 零框架、零前端构建、纯标准库 HTTP 服务，手机同 Wi-Fi 也能直接操作。
 
-仓库：<https://gitee.com/CBSldf/h3-studio>　作者：**CBSldf** · 许可：**CC BY-NC 4.0**（署名 + 非商业，商用请联系作者）
+仓库：<https://gitee.com/CBSldf/h3-studio>（主）· <https://github.com/CBSldf/h3-studio>（GitHub 镜像，由 Gitee 自动推送同步）　作者：**CBSldf** · 许可：**CC BY-NC 4.0**（署名 + 非商业，商用请联系作者）
 
 ---
 
@@ -64,7 +64,10 @@ H3 Studio 的做法很土但有效：
 想手动来：
 
 ```bash
+# 主仓库（Gitee，国内快）
 git clone https://gitee.com/CBSldf/h3-studio.git && cd h3-studio
+# GitHub 镜像（内容与本仓库完全一致，海外或习惯 GitHub 的用这个）
+# git clone https://github.com/CBSldf/h3-studio.git && cd h3-studio
 pip install pillow numpy imageio-ffmpeg
 
 python studio/launch.py        # config.json 缺了会自动生成，起来后再核对 comfy_root / python
@@ -118,6 +121,13 @@ curl -s -X POST -H "X-API-Key: $KEY" -H "Content-Type: application/json" \
 
 本仓库根目录的 `SKILL.md` 就是技能定义。把它放进 Agent 的技能目录即可（例如 WorkBuddy 的 `~/.workbuddy/skills/h3-studio/`），
 Agent 会自动按「A 起服务 / B 出片 API」两条路径工作，不必读源码、不必猜参数。
+
+## 仓库与镜像
+
+| 位置 | 地址 | 说明 |
+| --- | --- | --- |
+| Gitee（主） | <https://gitee.com/CBSldf/h3-studio> | 所有提交先到这里，issue / PR 也请提到这里 |
+| GitHub（镜像） | <https://github.com/CBSldf/h3-studio> | 由 Gitee 的推送镜像自动同步，内容与主仓库逐提交一致，**请勿在 GitHub 侧直接改**（会被下次同步覆盖） |
 
 ## 合规与边界
 
