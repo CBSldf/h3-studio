@@ -3338,7 +3338,9 @@ async function dropAssetOnStage(payload, stage, scope) {
       S.project = r.project || S.project;
       renderWork();
       const n = (r.character?.states || []).length;
-      return toast(n > 1 ? `已添加状态「${r.state?.name || '新状态'}」（共 ${n} 种）` : '已加入角色');
+      const base = n > 1 ? `已添加状态「${r.state?.name || '新状态'}」（共 ${n} 种）` : '已加入角色';
+      // 拖进来的是带场景的成品图时，抠图会抠不干净、关键帧里角色变成一块方图
+      return toast(r.warning ? `${base}。${r.warning}` : base, !!r.warning);
     }
     let sid;
     if (stage === 'script') {

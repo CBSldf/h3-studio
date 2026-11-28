@@ -1062,9 +1062,35 @@ def _char_name_from(text: str) -> str:
     return s or ""
 
 
+def _looks_like_scene_photo(path: Path) -> bool:
+    """判断一张图更像「带场景的成品图」还是「定妆图」。
+
+    定妆图四角通常是同一种浅色（白底/浅灰/透明），成品图四角则是天空、地面、
+    石台各不相同的颜色。四角差异大或整体偏暗，基本可以断定抠图抠不干净。
+    这里只用来给用户一句提醒，判断错了也不影响功能。
+    """
+    try:
+        with Image.open(path) as im0:
+            im = im0.convert("RGB")
+        w, h = im.size
+        k = max(4, min(w, h) // 20)
+        boxes = [(0, 0, k, k), (w - k, 0, w, k), (0, h - k, k, h), (w - k, h - k, w, h)]
+        meds = []
+        for bb in boxes:
+            px = list(im.crop(bb).resize((8, 8)).getdata())
+            meds.append(tuple(sorted(pp[i] for pp in px)[len(px) // 2] for i in range(3)))
+        diff = 0
+        for i in range(len(meds)):
+            for j in range(i + 1, len(meds)):
+                diff = max(diff, max(abs(meds[i][c] - meds[j][c]) for c in range(3)))
+        bright = sum(sum(m) / 3 for m in meds) / len(meds)
+        return diff > 45 or bright < 165
+    except Exception:
+        return False
+
+
 def pose_place(pose_name: str, shot: dict | None = None) -> dict:
     """角色在画面里的落点（x=中心横向占比, y=脚底纵向占比, h=身高占比）。
-
     站立占满画面是旧默认；坐/躺/蹲这类姿态如果也按 88% 高度贴底，
     会变成「坐在画面最底下、比背景还大」，像秋千这种需要坐在道具上的镜头必然对不上。
     镜头里显式写了 place 就以它为准（壁纸、精修这类需要卡点的场景用）。
@@ -4012,8 +4038,13 @@ class Handler(BaseHTTPRequestHandler):
                     st = ensure_char_state(ch, rel, body.get("state_name"))
                     ch["still"] = st["file"]
                     ch["state"] = st["id"]
-                    return self.json_out({"ok": True, "file": rel, "state": st,
-                                          "character": ch, "project": psave(p)})
+                    out = {"ok": True, "file": rel, "state": st,
+                           "character": ch, "project": psave(p)}
+                    if _looks_like_scene_photo(pdir(pid) / rel):
+                        out["warning"] = ("这张图看着是带场景的成品图，不是纯色/透明底的定妆图。"
+                                          "生成关键帧时背景抠不干净，角色会被贴成一块方图，"
+                                          "建议换一张白底三视图或抠好的立绘。")
+                    return self.json_out(out)
                 if target == "state":
                     # 只往角色身上加一张状态图，不动定妆图（三视图 / 黏土质感这类参考）
                     chars = p.get("characters") or []
