@@ -68,7 +68,7 @@ import comfy  # noqa: E402  （复用已有的配置/提交/下载能力）
 CFG = comfy.load_config()
 
 # ------------------------------------------------------------------ 存储位置
-# 素材默认放 studio/data（可用 STUDIO_ASSETS 指向外部目录）：
+# 素材统一放 E:\allvideos（config.json 的 studio.assets_dir，可用 STUDIO_ASSETS 覆盖）：
 #   projects/  项目工程（project.json + takes/frames/stills/uploads）
 #   library/   公共资产库，一级目录即分类
 #   cache/     缩略帧缓存
@@ -796,6 +796,9 @@ def new_shot(p: dict, data: dict | None = None) -> dict:
         "width": int(data.get("width") or p.get("width") or 768),
         "height": int(data.get("height") or p.get("height") or 1344),
         "seed": data.get("seed"), "first_frame": data.get("first_frame"),
+        # place: 角色在画面里的落点（x 中心 / y 脚底 / h 身高），壁纸这类要卡道具位置的镜头用；
+        # 不写就按姿态推断（坐卧类小一点、贴中间偏下）
+        "place": data.get("place") or None,
         "takes": [], "active_take": None, "status": "draft", "note": "",
     }
     p["shots"].append(s)
@@ -985,59 +988,125 @@ def extract_single_character(src: Path, out: Path) -> tuple[Path, bool]:
 
 
 def _cutout_white_bg(im: Image.Image) -> Image.Image:
-    """连通域抠白底：只抠与画面边缘相连的近白区域，避免误抠白毛/白靴。"""
+    """连通域抠背景：只抠与画面边缘相连的「接近背景色」区域，避免误抠白毛/白靴。
+
+    背景色用四角小块的中位色估计，不再硬编码纯白——定妆图常见浅灰渐变、
+    淡云、轻微 JPEG 噪声，按 210 阈值一刀切会整张抠不动，合成出来就是一个
+    硬邦邦的矩形贴图。抠图面积过小时退化为羽化椭圆遮罩，保证不会出现直角边。
+    """
     arr = np.asarray(im.convert("RGB")).astype(int)
-    mx = arr.max(axis=2)
-    mn = arr.min(axis=2)
-    near_white = (mn > 210) & ((mx - mn) < 28)
-    h, w = near_white.shape
+    h, w, _ = arr.shape
+    k = max(4, min(h, w) // 20)
+    corners = np.concatenate([
+        arr[:k, :k].reshape(-1, 3), arr[:k, -k:].reshape(-1, 3),
+        arr[-k:, :k].reshape(-1, 3), arr[-k:, -k:].reshape(-1, 3)])
+    bg = np.median(corners, axis=0)
+    dist = np.sqrt(((arr - bg) ** 2).sum(axis=2))
+    bright = arr.max(axis=2) > 170          # 背景必须够亮，别把暗部角色一起吃了
+    near_bg = (dist < 46) & bright
     vis = np.zeros((h, w), bool)
     dq = deque()
     for x in range(w):
         for y in (0, h - 1):
-            if near_white[y, x]:
+            if near_bg[y, x]:
                 vis[y, x] = True; dq.append((x, y))
     for y in range(h):
         for x in (0, w - 1):
-            if near_white[y, x]:
+            if near_bg[y, x]:
                 vis[y, x] = True; dq.append((x, y))
     while dq:
         x, y = dq.popleft()
         for nx, ny in ((x + 1, y), (x - 1, y), (x, y + 1), (x, y - 1)):
-            if 0 <= nx < w and 0 <= ny < h and not vis[ny, nx] and near_white[ny, nx]:
+            if 0 <= nx < w and 0 <= ny < h and not vis[ny, nx] and near_bg[ny, nx]:
                 vis[ny, nx] = True; dq.append((nx, ny))
-    # 再扩张两轮，吃掉角色边缘的白边过渡带
+    # 再扩张两轮，吃掉角色边缘的背景过渡带
     for _ in range(2):
         ext = vis.copy()
-        ext[1:-1, 1:-1] |= (near_white[1:-1, 1:-1] &
+        ext[1:-1, 1:-1] |= (near_bg[1:-1, 1:-1] &
                             (vis[:-2, 1:-1] | vis[2:, 1:-1] | vis[1:-1, :-2] | vis[1:-1, 2:]))
         vis = ext
+    cut = float(vis.mean())
+    if cut < 0.03:
+        # 背景没能抠开（复杂背景/整图渐变）：用羽化椭圆兜底，宁可边缘柔一点也不要直角
+        mask = Image.new("L", (w, h), 0)
+        ImageDraw.Draw(mask).ellipse((w * 0.10, h * 0.02, w * 0.90, h * 0.98), fill=255)
+        mask = mask.filter(ImageFilter.GaussianBlur(max(3, min(w, h) * 0.012)))
+        out = im.convert("RGBA")
+        out.putalpha(mask)
+        return out
     alpha = Image.fromarray(np.where(vis, 0, 255).astype(np.uint8))
-    alpha = alpha.filter(ImageFilter.GaussianBlur(0.8)).filter(ImageFilter.MinFilter(3))
+    alpha = alpha.filter(ImageFilter.GaussianBlur(1.2)).filter(ImageFilter.MinFilter(3))
     out = im.convert("RGBA")
     out.putalpha(alpha)
     return out
 
 
+_POSE_TAIL = re.compile(
+    r"[\s\-_·|]*(?:坐姿|坐下|站姿|站起|站立|躺卧|躺|卧|趴|蹲|跪|奔跑|跑|走|跳|飞|悬浮|"
+    r"打伞|撑伞|正面|侧面|背面|三视图|三视|全身|半身|定妆|状态|透明)\s*\d*$")
+
+
+def _char_name_from(text: str) -> str:
+    """从「光崽-坐下」「aa7d60_光崽坐姿定妆」这类素材名里推出角色名。
+
+    拖图建角色时旧逻辑一律叫「主角」，而分镜里写的是 @角色：光崽，两边对不上
+    就静默不挂参考图，用户得自己发现再改名。这里按姿态/视角后缀反向剥离。
+    """
+    s = re.sub(r"^[0-9a-f]{6,}_", "", str(text or "").strip())
+    if not s:
+        return ""
+    prev = None
+    while prev != s:
+        prev = s
+        s = _POSE_TAIL.sub("", s).strip(" -_·|")
+    return s or ""
+
+
+def pose_place(pose_name: str, shot: dict | None = None) -> dict:
+    """角色在画面里的落点（x=中心横向占比, y=脚底纵向占比, h=身高占比）。
+
+    站立占满画面是旧默认；坐/躺/蹲这类姿态如果也按 88% 高度贴底，
+    会变成「坐在画面最底下、比背景还大」，像秋千这种需要坐在道具上的镜头必然对不上。
+    镜头里显式写了 place 就以它为准（壁纸、精修这类需要卡点的场景用）。
+    """
+    if shot and isinstance(shot.get("place"), dict) and shot["place"]:
+        pl = shot["place"]
+        try:
+            return {"x": float(pl.get("x", 0.5)), "y": float(pl.get("y", 0.9)),
+                    "h": min(1.0, max(0.05, float(pl.get("h", 0.6))))}
+        except (TypeError, ValueError):
+            pass
+    n = str(pose_name or "")
+    if any(k in n for k in ("坐", "躺", "卧", "趴", "蹲", "跪")):
+        return {"x": 0.50, "y": 0.76, "h": 0.42}
+    return {"x": 0.60, "y": 0.97, "h": 0.88}
+
+
 def compose_scene_frame(char_src: Path, bg_src: Path, out: Path,
-                        w: int, h: int) -> Path:
+                        w: int, h: int, place: dict | None = None) -> Path:
     """
     把角色定妆图（自动裁正面+抠白底）合成到背景图上，生成一张
     「角色站在目标场景里」的完整首帧——解决 H3 只有一个图片输入口、
     角色图与背景图无法同时进入模型的根本限制。
     输出尺寸严格为 w×h（项目比例），不会像 crop 那样裁掉角色头部。
+    place 控制落点：x 中心、y 脚底、h 身高（都按画面比例），缺省为站立满屏。
     """
+    pl = place if isinstance(place, dict) and place else {"x": 0.60, "y": 0.97, "h": 0.88}
+    try:
+        px = float(pl.get("x", 0.60)); py = float(pl.get("y", 0.97)); ph = float(pl.get("h", 0.88))
+    except (TypeError, ValueError):
+        px, py, ph = 0.60, 0.97, 0.88
     # 1) 多视图裁正面
     front = out.parent / f"_front_{out.stem}.png"
     use, _ = extract_single_character(char_src, front)
     # 2) 抠白底
     char = _cutout_white_bg(Image.open(use).convert("RGBA"))
     cw, ch = char.size
-    # 3) 等比缩放到画面高度的 88%
-    th = max(1, int(h * 0.88))
+    # 3) 按落点高度等比缩放
+    th = max(1, int(h * max(0.05, min(1.0, ph))))
     tw = max(1, int(cw * th / ch))
-    if tw > w * 0.72:  # 太宽就按宽度回缩
-        tw = int(w * 0.72); th = int(ch * tw / cw)
+    if tw > w * 0.92:  # 太宽就按宽度回缩
+        tw = int(w * 0.92); th = max(1, int(ch * tw / cw))
     char = char.resize((tw, th), Image.LANCZOS)
     # 4) 背景 cover 铺满目标画布
     bg = Image.open(bg_src).convert("RGB")
@@ -1046,13 +1115,14 @@ def compose_scene_frame(char_src: Path, bg_src: Path, out: Path,
     bg = bg.resize((max(1, int(bw * sc)), max(1, int(bh * sc))), Image.LANCZOS)
     bx = (bg.width - w) // 2; by = (bg.height - h) // 2
     canvas = bg.crop((bx, by, bx + w, by + h)).convert("RGBA")
-    # 5) 角色放在画面右三分一处，脚接近底部
-    cx = int(w * 0.60); cy = h - th - int(h * 0.03)
-    cx = max(0, min(cx, w - tw)); cy = max(0, cy)
+    # 5) 按落点摆位置（x 为中心、y 为脚底）
+    cx = int(w * px - tw / 2)
+    cy = int(h * py - th)
+    cx = max(0, min(cx, w - tw)); cy = max(0, min(cy, h - th))
     # 接地阴影
     sh = Image.new("RGBA", (tw, th), (0, 0, 0, 0))
     ImageDraw.Draw(sh).ellipse((tw * 0.15, th * 0.93, tw * 0.85, th * 0.99), fill=(0, 0, 0, 90))
-    sh = sh.filter(ImageFilter.GaussianBlur(14))
+    sh = sh.filter(ImageFilter.GaussianBlur(max(6, int(th * 0.02))))
     canvas.alpha_composite(sh, (cx, min(cy + int(th * 0.02), h - 1)))
     canvas.alpha_composite(char, (cx, cy))
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -1324,10 +1394,10 @@ def lora_dirs() -> list[Path]:
     env = os.environ.get("H3_LORA_DIR")
     if env:
         dirs.insert(0, Path(env))
-    root = CFG.get("models_root") or CFG.get("comfy_root")
-    if root:
-        dirs.append(Path(root) / "loras")
-        dirs.append(Path(root) / "models" / "loras")
+    for cand in ("D:/Comfy-Desktop/ComfyUI-Shared/models/loras",
+                 "C:/Comfy-Desktop/ComfyUI-Shared/models/loras",
+                 "D:/Comfy-Desktop/ComfyUI-Installs/ComfyUI/ComfyUI/models/loras"):
+        dirs.append(Path(cand))
     return dirs
 
 
@@ -2105,8 +2175,29 @@ def run_keyframe_job(job: dict) -> None:
         f"scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h}",
         "-frames:v", "1", "-q:v", "2", resized])
 
+    # 有背景图时先把「角色 + 背景」合成成底图再送去重绘：
+    # 只喂角色图 + 背景文字描述的话，denoise 0.38 足以让模型把整张背景重画一遍，
+    # 用户上传的秋千/风铃/场景会全丢，只剩下提示词里的泛化想象。
+    input_src = resized
+    bg_comp = False
+    if bg_rel and prm.get("use_background", True):
+        job_patch(job["id"], phase="合成角色与背景", progress=5)
+        try:
+            pose_name = ""
+            hit_state = next((s for s in (ch.get("states") or []) if s.get("file") == img_rel), None)
+            if hit_state:
+                pose_name = hit_state.get("name") or ""
+            comp = pdir(pid) / "frames" / f"kfbase_{sid}_{uid('f', 4)}.png"
+            compose_scene_frame(ref_src, pdir(pid) / bg_rel, comp, w, h,
+                                place=pose_place(pose_name, shot))
+            input_src = comp
+            bg_comp = True
+        except Exception as e:          # 抠图/合成失败就退回角色图，别把整条任务打死
+            job_patch(job["id"], phase=f"背景合成失败，退回角色图：{e}", progress=5)
+            input_src = resized
+
     job_patch(job["id"], phase="上传参考图", progress=6)
-    ref = comfy_upload(resized)
+    ref = comfy_upload(input_src)
     wf = wf_load("qwen_img2img.json")
     wf_set(wf, "LoadImage", "image", ref)
 
@@ -2128,8 +2219,10 @@ def run_keyframe_job(job: dict) -> None:
 
     seed = int(prm.get("seed") or shot.get("seed") or random.randint(1, 2 ** 31 - 1))
     wf_set(wf, "KSampler", "seed", seed)
-    # denoise 默认 0.38：低于 0.35 出不了新姿态，高于 0.5 会重绘掉身份
-    wf_set(wf, "KSampler", "denoise", float(prm.get("denoise") or 0.38))
+    # denoise：只有角色图时 0.38（低于 0.35 出不了新姿态，高于 0.5 会重绘掉身份）；
+    # 已经是「角色+背景」合成底图时压到 0.32——角色要融进光影，但场景结构必须留住
+    base_denoise = 0.32 if bg_comp else 0.38
+    wf_set(wf, "KSampler", "denoise", float(prm.get("denoise") or base_denoise))
     wf_set(wf, "KSampler", "steps", int(prm.get("steps") or 20))
     wf_set(wf, "SaveImage", "filename_prefix", f"studio/{pid}/keyframe_{sid}")
     job_patch(job["id"], phase="提交工作流", progress=8, est=180)
@@ -2464,8 +2557,152 @@ def pending_drop(qid: str) -> None:
         shutil.rmtree(d, ignore_errors=True)
 
 
-# 内置示例工程从开源版移除：示例原素材属于第三方作品，本仓库不再分发。
-# 需要的同学自己建一个项目，按 docs/usage.md 走一遍六步流水线即可。
+# ------------------------------------------------- 内置示例：蝶 · 战后黄昏
+# 素材来自 public library 的「蝶妹」分类。首次打开示例时把关键帧 / 分镜片段 /
+# 成片复制进项目，之后六步编辑器里看到的就是一条真实完成的首尾锚定工作流。
+DIE_PID = "pdie001"
+DIE_LIB = user_lib_dir("admin") / "蝶妹"
+DIE_SCENE = ("战后旷野草地，白色野花零星开放，远处低矮山丘笼罩薄雾，黄昏粉紫天空；"
+             "蝶：单侧麻花辫、黑色贝雷帽与护目镜、雕花银色骑士板甲、深绿色内衬、"
+             "米白色破旧长披风、全套金属护臂护腿，面部保持原作辨识度。")
+DIE_KEYS = [
+    "1.坐着场景/1.蝶坐.jpeg",
+    "1.坐着场景/2.蝶刚握花.png",
+    "1.坐着场景/3.蝶握花哭.png",
+    "2.走着场景/1.蝶刚准备站立.jpeg",
+    "2.走着场景/2.蝶用力但缓慢踉跄奔跑.png",
+    "3.怀念/1.蝶走到墓碑前.jpeg",
+    "3.怀念/2.蝶献花.jpeg",
+    "3.怀念/3.蝶瘫坐.jpeg",
+    "4.尾声/1.缩小场景.jpeg",
+    "4.尾声/2.再缩小场景.jpeg",
+    "4.尾声/3.再缩小场景.jpeg",
+    "4.尾声/4.最终.jpeg",
+]
+DIE_SHOTS = [
+    ("静坐垂头", "蝶背对空旷天空坐在草地中央，贝雷帽低垂，披风拖在身后，发光圣剑横放身侧。",
+     "单一连续动作：低头静坐 → 抬头，右手探进草丛。镜头：固定机位，焦点从草丛拉回侧脸。",
+     "旷野风声 + 盔甲轻响 + 一次深呼吸"),
+    ("摘花握花", "蝶的手指碰到白色野花，摘花收手，把花束抱到胸前，眼泪落下。",
+     "单一连续动作：指尖触花 → 收手抱花。镜头：固定，极缓推近 6%。",
+     "风声 + 花瓣摩擦 + 压抑抽泣"),
+    ("撑剑起身", "蝶收住泪，撑剑发力，上身直立抬成半跪。",
+     "单一连续动作：撑剑 → 抬成半跪。镜头：固定，随起身微抬。",
+     "金属剑触地 + 呼吸加重"),
+    ("起身迈步", "蝶拔剑横提，起步，前倾小跑。",
+     "单一连续动作：起身 → 前倾小跑。镜头：低机位侧向跟随。",
+     "脚步踩草 + 披风猎猎"),
+    ("踉跄前行", "蝶持续踉跄前冲，逐渐减速，剑尖点地停住。",
+     "单一连续动作：踉跄前冲 → 减速停住。镜头：横移跟拍后停住。",
+     "急促脚步 + 剑尖点地"),
+    ("扑至碑前", "蝶屈膝下跪，把白花放到碑脚，收手。",
+     "单一连续动作：走近 → 跪下献花。镜头：固定并下降到跪姿高度。",
+     "膝盖落地 + 布料摩擦"),
+    ("跪献白花", "蝶重心后落，背贴碑身滑坐，垂头。",
+     "单一连续动作：跪姿 → 背贴碑身滑坐。镜头：固定，随下落下沉。",
+     "布料拖地 + 低声哭泣"),
+    ("滑坐倚碑", "镜头后拉升高，蝶退到中景偏下，山谷层次展开。",
+     "单一连续动作：人物由近景退到中景。镜头：匀速后拉升高。",
+     "风声渐强"),
+    ("镜头拉远", "山谷层次展开，雾带缓慢漂移，蝶缩成中远景。",
+     "单一连续动作：雾带漂移。镜头：匀速后拉，地平线下移。",
+     "开阔风声"),
+    ("继续拉远", "天地逐渐铺满画面，蝶成为小点。",
+     "单一连续动作：草浪起伏。镜头：近乎静止，极缓升高。",
+     "风声铺满"),
+    ("极远收尾", "云层横移，光线变暗，草浪平息。",
+     "单一连续动作：云层横移、光变暗。镜头：基本静止，仅上抬。",
+     "风声收尾 + 余响"),
+]
+
+
+def _die_src(rel: str) -> Path:
+    p = DIE_LIB / rel
+    if p.is_file():
+        return p
+    name = Path(rel).name
+    hits = [f for f in DIE_LIB.rglob(name) if f.is_file()]
+    if not hits:
+        raise RuntimeError(f"资产库「蝶妹」缺少 {rel}")
+    return hits[0]
+
+
+def ensure_die_example() -> dict:
+    proj_dir = pdir(DIE_PID)
+    if (proj_dir / "project.json").is_file():
+        return pload(DIE_PID)
+    if not DIE_LIB.is_dir():
+        raise RuntimeError("资产库还没有「蝶妹」素材，请先放到 users/admin/library/蝶妹")
+    clips = sorted((DIE_LIB / "成片" / "镜头片段").glob("*.mp4"))
+    if len(clips) < len(DIE_SHOTS):
+        raise RuntimeError("资产库「蝶妹/成片/镜头片段」不足 11 段")
+    if proj_dir.exists():
+        shutil.rmtree(proj_dir)
+    for sub in ("takes", "frames", "stills", "uploads"):
+        (proj_dir / sub).mkdir(parents=True, exist_ok=True)
+
+    p = {
+        "id": DIE_PID, "name": "蝶 · 战后黄昏（示例）", "owner": AUTH_USER,
+        "logline": "首尾锚定示例：12 张关键帧串成 11 段过渡，上一段末帧 = 下一段首帧",
+        "style": "次世代写实 CG，虚幻引擎 5 渲染，电影级自然柔光，低饱和清冷黄昏",
+        "aspect": "21:9", "width": 1184, "height": 544,
+        "created": now_s(), "updated": now_s(),
+        "characters": [], "shots": [], "final": None,
+        "notes": ("首尾锚定做法：第 n 段首帧 = Kn，尾帧 = Kn+1，模型只生成两张图之间的过渡，"
+                  "因此上一段末帧必然等于下一段首帧。实测末帧落点 MAE≈3/255、灰度相关 0.9994，"
+                  "11 段拼接处肉眼无接缝。画质：一采 1184×544 → 潜空间 2x → 二采 2368×1088；"
+                  "帧数 17k+5；音频按段 RMS 归一到 -23dB。完整表格见资产库 "
+                  "蝶妹/成片/分镜与提示词总表.md。"),
+    }
+    still_src = _die_src("场景资产/人物资产/蝶正常形态三视图.jpeg")
+    still_dest = proj_dir / "stills" / ("bie_still" + still_src.suffix.lower())
+    shutil.copy2(still_src, still_dest)
+    p["characters"].append({
+        "id": uid("c", 5), "name": "蝶妹",
+        "anchor": ("三角洲行动干员「蝶」：单侧麻花辫、黑色贝雷帽与护目镜、雕花银色骑士板甲、"
+                   "深绿色内衬、米白色破旧长披风、金属护臂护腿；保留原作面部辨识度。"),
+        "still": f"stills/{still_dest.name}",
+    })
+
+    for i, (title, action, timeline, audio) in enumerate(DIE_SHOTS):
+        src_key = _die_src(DIE_KEYS[i])
+        key_name = f"k{i + 1:02d}{src_key.suffix.lower()}"
+        shutil.copy2(src_key, proj_dir / "frames" / key_name)
+        clip = clips[i]
+        take_name = f"t{i + 1:02d}{clip.suffix.lower()}"
+        shutil.copy2(clip, proj_dir / "takes" / take_name)
+        info = probe(proj_dir / "takes" / take_name)
+        take_id = uid("t", 6)
+        rec = {
+            "id": take_id, "file": f"takes/{take_name}", "created": now_s(),
+            "seed": 0, "prompt": "", "dur": info["dur"],
+            "w": info["w"], "h": info["h"], "kind": "example",
+            "note": f"首帧 {DIE_KEYS[i].split('/')[-1].rsplit('.', 1)[0]} → 尾帧 K{i + 2:02d}",
+            "prompt_id": "example", "elapsed": 0,
+            "first_frame": f"frames/{key_name}",
+        }
+        p["shots"].append({
+            "id": uid("s", 6), "title": title,
+            "scene": DIE_SCENE + action, "timeline": timeline, "audio": audio,
+            "prompt": "", "duration": round(info["dur"], 2),
+            "width": 1184, "height": 544, "seed": 0,
+            "first_frame": rec["first_frame"],
+            "takes": [rec], "active_take": take_id, "status": "ready",
+            "note": f"首尾锚定：K{i + 1:02d} → K{i + 2:02d}，只生成两张图之间的单一连续动作",
+        })
+
+    final_src = DIE_LIB / "成片" / "蝶_战后黄昏_连贯版_2368x1088.mp4"
+    if final_src.is_file():
+        shutil.copy2(final_src, proj_dir / "final.mp4")
+        finfo = probe(proj_dir / "final.mp4")
+        p["final"] = {
+            "file": "final.mp4", "dur": finfo["dur"], "created": now_s(),
+            "shots": [s["id"] for s in p["shots"]], "missing": [], "reencoded": False,
+        }
+    psave(p)
+    return p
+
+
 
 
 # ------------------------------------------------------------------ HTTP 层
@@ -2531,7 +2768,7 @@ def ext_add_character(p: dict, item: dict, asset_map: dict) -> dict:
 
 def ext_add_shot(p: dict, item: dict, asset_map: dict) -> dict:
     data = {}
-    for k in ("title", "scene", "timeline", "audio", "prompt", "duration", "seed"):
+    for k in ("title", "scene", "timeline", "audio", "prompt", "duration", "seed", "place"):
         if item.get(k) is not None:
             data[k] = item[k]
     # 兼容中文键
@@ -3555,6 +3792,25 @@ class Handler(BaseHTTPRequestHandler):
             rel = str(dest.relative_to(pdir(pid))).replace("\\", "/")
             return self.json_out({"ok": True, "file": rel, "url": f"/media/{pid}/{rel}"})
 
+        # ---- 内置示例
+        if head == "example":
+            action = parts[2] if len(parts) > 2 else ""
+            if action == "die" and method == "POST":
+                try:
+                    p = ensure_die_example()
+                    if (p.get("owner") or AUTH_USER) != me["user"]:
+                        # 示例被人开过了：给当前用户复制一份，避免多人共用一个工程
+                        nid = uid("p")
+                        shutil.copytree(pdir(p["id"]), pdir(nid))
+                        cp = jload(pdir(nid) / "project.json")
+                        cp["id"] = nid
+                        cp["owner"] = me["user"]
+                        jsave(pdir(nid) / "project.json", cp)
+                        p = cp
+                    return self.json_out({"ok": True, "project": p})
+                except Exception as e:
+                    return self.err(str(e), 500)
+
         # ---- 公共资产库：分类 = library 下的一级目录
         if head == "library":
             action = parts[2] if len(parts) > 2 else ""
@@ -3741,7 +3997,11 @@ class Handler(BaseHTTPRequestHandler):
                 if target == "still":
                     chars = p.get("characters") or []
                     if not chars:
-                        ch = {"id": uid("c", 5), "name": body.get("name") or "主角",
+                        # 角色名优先用调用方给的 name，其次从素材名推（光崽-坐下 → 光崽），
+                        # 最后才退回「主角」：否则分镜里 @角色：光崽 挂不上参考图
+                        nm = (body.get("name") or "").strip() \
+                            or _char_name_from(body.get("state_name")) or "主角"
+                        ch = {"id": uid("c", 5), "name": nm,
                               "anchor": "", "still": None, "states": [], "state": None}
                         chars.append(ch)
                         p["characters"] = chars
@@ -3758,7 +4018,9 @@ class Handler(BaseHTTPRequestHandler):
                     # 只往角色身上加一张状态图，不动定妆图（三视图 / 黏土质感这类参考）
                     chars = p.get("characters") or []
                     if not chars:
-                        ch = {"id": uid("c", 5), "name": body.get("name") or "主角",
+                        nm = (body.get("name") or "").strip() \
+                            or _char_name_from(body.get("state_name")) or "主角"
+                        ch = {"id": uid("c", 5), "name": nm,
                               "anchor": "", "still": None, "states": [], "state": None}
                         chars.append(ch)
                         p["characters"] = chars
@@ -3866,7 +4128,7 @@ class Handler(BaseHTTPRequestHandler):
 
             if method == "PATCH" and not action:
                 for k in ("title", "scene", "timeline", "audio", "prompt", "final_prompt", "duration",
-                          "width", "height", "seed", "first_frame", "note", "status"):
+                          "width", "height", "seed", "first_frame", "note", "status", "place"):
                     if k in body:
                         shot[k] = body[k]
                 return self.json_out({"ok": True, "shot": shot, "project": psave(p)})
@@ -4004,7 +4266,7 @@ class Handler(BaseHTTPRequestHandler):
                     continue
                 data = {}
                 for k in ("title", "scene", "timeline", "audio", "prompt",
-                          "duration", "seed", "first_frame", "width", "height"):
+                          "duration", "seed", "first_frame", "width", "height", "place"):
                     if k in item and item[k] is not None:
                         data[k] = item[k]
                 # 兼容中文常用字段名（别的 AI 可能输出「画面/时间线/音轨」）
