@@ -970,6 +970,43 @@ def _is_multi_view(img: Image.Image) -> bool:
     return img.size[0] / max(img.size[1], 1) > 1.6
 
 
+def _fg_col_runs(im: Image.Image) -> list[tuple[int, int]]:
+    """把人物从背景里分出来，返回列投影上的连续前景段。
+
+    多视图定妆图里的几个形象并不均分画面（常是一大两小、左右留白不等），
+    按 w/3 硬切必然切到邻居的手、脚或披风，于是合成出来的人物「多一条腿」。
+    这里改成看真实前景：取列方向上互不相连的段，即每个形象一段。
+    """
+    arr = np.asarray(im.convert("RGB")).astype(int)
+    h, w, _ = arr.shape
+    # 判据不用「与四角背景色的色差」：浅灰渐变底、地面反光会把整列都判成前景，
+    # 几个形象就粘成一段切不开。改用「够暗 或 够彩」——人物一定有暗部（黑脸 /
+    # 深色头发 / 描边）或高饱和（斗篷 / 配饰），浅色背景和云几乎没有。
+    mx = arr.max(axis=2)
+    lum = arr.mean(axis=2)
+    sat = mx - arr.min(axis=2)
+    fg = (lum < 150) | (sat > 80)
+    col = fg.sum(axis=0)
+    thr = max(2, int(h * 0.02))
+    runs: list[tuple[int, int]] = []
+    start = None
+    for x in range(w):
+        if col[x] > thr and start is None:
+            start = x
+        elif col[x] <= thr and start is not None:
+            runs.append((start, x - 1)); start = None
+    if start is not None:
+        runs.append((start, w - 1))
+    gap = max(2, int(w * 0.008))               # 同一角色被拆开的窄缝要合回去
+    merged: list[tuple[int, int]] = []
+    for a, b in runs:
+        if merged and a - merged[-1][1] <= gap:
+            merged[-1] = (merged[-1][0], b)
+        else:
+            merged.append((a, b))
+    return [(a, b) for a, b in merged if (b - a) >= w * 0.05]
+
+
 def extract_single_character(src: Path, out: Path) -> tuple[Path, bool]:
     """
     定妆图若是横向多视图拼图，自动裁出最左一份（约定为正面）。竖图/单人原样返回。
@@ -980,10 +1017,25 @@ def extract_single_character(src: Path, out: Path) -> tuple[Path, bool]:
         if not _is_multi_view(im):
             return src, False
         w, h = im.size
-        parts = 3 if w / h >= 1.7 else 2
-        cw = w // parts
+        try:
+            runs = _fg_col_runs(im)
+        except Exception:
+            runs = []
+        if len(runs) >= 2:
+            # 画面里确实是好几个互不相连的形象：取最左一段，按真实边界裁
+            a, b = runs[0]
+            pad = max(2, int(w * 0.012))
+            x0, x1 = max(0, a - pad), min(w, b + pad)
+        elif len(runs) == 1 and (runs[0][1] - runs[0][0]) <= w * 0.62:
+            # 只有一个人，只是画布偏宽（横版海报/场景图）——不要切
+            return src, False
+        else:
+            # 几个人粘在一起分不开：退回按份数均分
+            parts = 3 if w / h >= 1.7 else 2
+            cw = w // parts
+            x0, x1 = int(cw * 0.03), int(cw * 0.97)
         out.parent.mkdir(parents=True, exist_ok=True)
-        im.crop((int(cw * 0.03), 0, int(cw * 0.97), h)).save(out)
+        im.crop((x0, 0, x1, h)).save(out)
         return out, True
 
 
@@ -1104,7 +1156,9 @@ def pose_place(pose_name: str, shot: dict | None = None) -> dict:
             pass
     n = str(pose_name or "")
     if any(k in n for k in ("坐", "躺", "卧", "趴", "蹲", "跪")):
-        return {"x": 0.50, "y": 0.76, "h": 0.42}
+        # 坐姿的包围盒底边是脚（盘腿时脚在身前），不是承重点。按脚底对齐座面
+        # 会让臀部浮在座面上方一截，看起来像悬空。y=0.70 让臀部落到座面上。
+        return {"x": 0.50, "y": 0.70, "h": 0.38}
     return {"x": 0.60, "y": 0.97, "h": 0.88}
 
 
@@ -1171,6 +1225,9 @@ def build_keyframe_prompt(p: dict, shot: dict, ch: dict, anchor: str,
         f"【身份硬约束】严格按以下外貌绘制，逐项不得更改：{anchor}\n"
         f"正脸朝向镜头，头部完整无遮挡；"
         f"同一张脸、同一发型发色、同一套服装配色、同一体型，不要换人、不要换装。\n"
+        f"【肢体硬约束】只有一双手、一双腿，每个肢体只出现一次；关节朝向自然，"
+        f"不要多手多脚、不要重复肢体、不要出现第二个身影；坐姿时臀部实实在在压在"
+        f"座面或地面上，与座面接触，不得悬空。\n"
     )
     if has_bg:
         head += (
@@ -1803,7 +1860,8 @@ def run_shot_job(job: dict, kind: str) -> None:
     # 只有修窗口/接力需要精确起点时，才沿用原来的抽帧 + I2V。
     omni_specs: list[dict] = []
     omni_uploaded: list[str] = []
-    omni_mode = kind not in ("repair_window", "repair_tail") and prm.get("use_omni_ref", True)
+    omni_mode = kind not in ("repair_window", "repair_tail") and \
+        prm.get("use_omni_ref", not (shot.get("first_frame") or "").strip())
     if omni_mode:
         omni_specs = omni_reference_specs(p, shot, prm)
 
@@ -1884,6 +1942,13 @@ def run_shot_job(job: dict, kind: str) -> None:
         frame_path = None
         frame_kind = "omni_ref"
     else:
+        # I2VA：这一镜已经有首帧图，图就是唯一构图依据。下面文字里的场景描述只作补充，
+        # 不能再让模型按文字重排——否则它会把人从坐姿改回站姿、放大或挪位（悬空/多腿的来源）。
+        _ff = (shot.get("first_frame") or "").strip()
+        if _ff and prm.get("use_first_frame", True) and (pdir(pid) / _ff).is_file():
+            prompt = ("以参考首帧为唯一构图依据：人物、姿势、大小、在画面中的位置、服装、"
+                      "场景布局全部与首帧保持一致，镜头固定不动、不推近不拉远、不变焦。"
+                      "只在首帧基础上做以下描述的小幅动作，不要重排构图、不要换姿势。\n\n" + prompt)
         # 首帧智能决策：有人物镜优先角色正面图，纯背景镜用场景图。
         refs = shot_refs(shot)
         if frame_path is None:
@@ -2092,11 +2157,10 @@ def run_shot_job(job: dict, kind: str) -> None:
     p = pload(pid)
     shot = find_shot(p, sid)
     shot["takes"].append(rec)
-    # 新生成的 take 只进候选列表，不自动「采用」：采用必须由用户在修片页显式确认。
-    # 仅在「这镜从未有过任何已采用版本」时兜底采用第一条，保证成片页不会全空；
-    # 已有采用版本时，新 take 保留为候选，绝不覆盖用户已定稿的版本。
-    if not shot.get("active_take"):
-        shot["active_take"] = rec["id"]
+    # 新生成出来的这一条直接采用：用户点「生成/重跑」的目的就是把它换上去，
+    # 停在候选列表里会让「合成了却还是旧画面」——改了参数重跑却看不到变化。
+    # 旧版本仍留在 takes 里，修片页随时能切回去。
+    shot["active_take"] = rec["id"]
     shot["status"] = "ready"
     shot["seed"] = int(seed)
     if kind in ("repair_window", "repair_tail") and src_take:
@@ -2247,7 +2311,10 @@ def run_keyframe_job(job: dict) -> None:
     wf_set(wf, "KSampler", "seed", seed)
     # denoise：只有角色图时 0.38（低于 0.35 出不了新姿态，高于 0.5 会重绘掉身份）；
     # 已经是「角色+背景」合成底图时压到 0.32——角色要融进光影，但场景结构必须留住
-    base_denoise = 0.32 if bg_comp else 0.38
+    # 有背景合成图时，角色已站在正确位置上，重绘只需要把角色和背景的光影揉到一起。
+    # 0.32 仍会重排身体结构（坐姿被画成多出一条腿、臀部被抬离座面），降到 0.20：
+    # 结构基本原样保留，只改色温和边缘过渡。
+    base_denoise = 0.20 if bg_comp else 0.38
     wf_set(wf, "KSampler", "denoise", float(prm.get("denoise") or base_denoise))
     wf_set(wf, "KSampler", "steps", int(prm.get("steps") or 20))
     wf_set(wf, "SaveImage", "filename_prefix", f"studio/{pid}/keyframe_{sid}")
