@@ -17,6 +17,7 @@ const S = {
   editing: false,
   jobSig: '',
   takesSig: '',
+  jobPage: {},        // 产线各分组当前页码（任务多时每页 3 条）
   lastFetch: 0,
   stageHtml: '',      // #stage 当前渲染出的 HTML，内容没变就不重写（保住正在播的视频）
   stageHtmlKey: '',   // 上面那份 HTML 属于哪个阶段
@@ -486,6 +487,7 @@ function renderWork() {
   renderNodes();
   renderCenter();
   renderDrawer();
+  hookVideos();
   requestAnimationFrame(drawWires);
 }
 
@@ -631,6 +633,67 @@ function restoreVideos(snaps, root) {
   });
 }
 
+/* ── 视频加载进度：让人看得见「已经加载到哪」，没下完也能先看已下好的部分 ──
+   浏览器只在按下播放后才认真缓冲的话，用户会以为「视频坏了」。
+   所以：带控件的播放器一律 preload=auto，并在视频上挂一条实时缓冲进度 + 一句人话状态。 */
+const VID_HOOKED = new WeakSet();
+
+function hookVideos(root) {
+  const scope = root || document;
+  const list = scope.matches && scope.matches('video') ? [scope] : $$('video', scope);
+  list.forEach((v) => {
+    if (VID_HOOKED.has(v)) return;
+    VID_HOOKED.add(v);
+    try { mountVideoLoad(v); } catch (e) { /* 挂不上也不该影响播放 */ }
+  });
+}
+
+function mountVideoLoad(v) {
+  const host = v.parentElement;
+  if (!host) return;
+  if (v.hasAttribute('controls') || !v.muted) v.preload = 'auto';
+  if (getComputedStyle(host).position === 'static') host.classList.add('vid-host');
+  const box = document.createElement('div');
+  box.className = 'vid-load';
+  box.innerHTML = `<div class="vid-load-bar"><i></i></div>
+    <div class="vid-load-txt"><i class="vid-dot"></i><span>读取中…</span></div>`;
+  host.appendChild(box);
+  const bar = box.querySelector('.vid-load-bar > i');
+  const txt = box.querySelector('span');
+  const upd = () => {
+    const dur = isFinite(v.duration) && v.duration > 0 ? v.duration : 0;
+    let buf = 0;
+    try { if (v.buffered.length) buf = v.buffered.end(v.buffered.length - 1); } catch (e) { buf = 0; }
+    const pct = dur > 0 ? Math.min(100, (buf / dur) * 100) : 0;
+    bar.style.width = pct.toFixed(1) + '%';
+    if (v.error) {
+      box.className = 'vid-load err';
+      txt.textContent = '加载失败，点这里重试';
+      return;
+    }
+    const full = dur > 0 && buf >= dur - 0.3;
+    box.classList.toggle('full', full);
+    box.classList.toggle('wait', v.readyState < 3 && !full);
+    // 画布上的小缩略视频只留一条细进度，别糊一堆字在卡片上
+    box.classList.toggle('mini', v.clientHeight > 0 && v.clientHeight < 130);
+    if (full) txt.textContent = '已全部加载';
+    else if (v.readyState >= 3) {
+      // 浏览器不会一口气下完整个文件，缓冲到 89% 就停住很正常；
+      // 这时候说「已缓冲，现在就能播」比一直显示「正在加载」更贴合实际。
+      txt.textContent = v.paused
+        ? `已缓冲 ${Math.round(pct)}% · ${buf.toFixed(1)}/${dur.toFixed(1)}s，现在就能播`
+        : `已缓冲 ${Math.round(pct)}% · ${buf.toFixed(1)}/${dur.toFixed(1)}s，可边下边看`;
+    } else if (dur > 0) txt.textContent = `正在加载 ${Math.round(pct)}% · ${buf.toFixed(1)}/${dur.toFixed(1)}s`;
+    else txt.textContent = '正在读取视频信息…';
+  };
+  ['loadedmetadata', 'loadeddata', 'progress', 'suspend', 'stalled', 'canplay', 'canplaythrough',
+    'playing', 'waiting', 'seeking', 'seeked', 'timeupdate', 'durationchange', 'error', 'emptied']
+    .forEach((ev) => v.addEventListener(ev, upd));
+  // 失败时点一下重新拉一次，不用刷新整页
+  box.addEventListener('click', () => { if (v.error) { v.load(); setTimeout(upd, 400); } });
+  upd();
+}
+
 /* 返回 true 表示 DOM 真被重写过（调用方需要重新 bind） */
 function paintStage() {
   const stage = $('#stage');
@@ -643,6 +706,7 @@ function paintStage() {
   S.stageHtmlKey = S.stage;
   S.stageHtml = html;
   restoreVideos(snaps, stage);
+  hookVideos(stage);
   return true;
 }
 
@@ -1223,16 +1287,66 @@ function boardCard(s, i) {
 }
 
 /* ───────────────────────────── ④ 产线 ───────────────────────────── */
+/* 产线任务分组分页：一栏最多显示 3 条，超出的用页码翻。
+   任务多的时候整页会拉得很长，翻页比一直滚更接近大家熟悉的列表交互。 */
+const JOB_PER_PAGE = 3;
+const JOB_ORDER = { running: 0, queued: 1, error: 2, done: 3 };
+
+function sortJobs(items) {
+  // 在跑的排最前，排队的其次，失败的排第三（要人处理），已完成的垫底
+  return items.slice().sort((a, b) => {
+    const d = (JOB_ORDER[a.status] ?? 9) - (JOB_ORDER[b.status] ?? 9);
+    if (d) return d;
+    return String(b.started || b.created || '').localeCompare(String(a.started || a.created || ''));
+  });
+}
+
+function pageNumbers(cur, total) {
+  if (total <= 7) return Array.from({ length: total }, (_, i) => i + 1);
+  const keep = [...new Set([1, cur - 1, cur, cur + 1, total])]
+    .filter((n) => n >= 1 && n <= total).sort((a, b) => a - b);
+  const out = [];
+  keep.forEach((n, i) => {
+    if (i && n - keep[i - 1] > 1) out.push('…');
+    out.push(n);
+  });
+  return out;
+}
+
+function jobPager(key, total, cur) {
+  const pages = Math.ceil(total / JOB_PER_PAGE);
+  if (pages <= 1) return '';
+  const btn = (n, label, extra = '', on = false) =>
+    `<button class="pg-btn${on ? ' on' : ''}" data-act="jobpage" data-g="${esc(key)}" data-n="${n}" ${extra}>${label}</button>`;
+  const nums = pageNumbers(cur, pages).map((n) => (n === '…'
+    ? '<span class="pg-gap">…</span>' : btn(n, String(n), '', n === cur))).join('');
+  return `<div class="pg">
+    ${btn(cur - 1, '‹', cur <= 1 ? 'disabled' : '')}
+    ${nums}
+    ${btn(cur + 1, '›', cur >= pages ? 'disabled' : '')}
+    <span class="pg-total">第 ${cur}/${pages} 页 · 共 ${total} 条</span>
+  </div>`;
+}
+
 function renderLine() {
   const c = (S.state && S.state.comfy) || {};
   const jobs = (S.state && S.state.jobs) || [];
+  if (!S.jobPage) S.jobPage = {};
   const groups = JOB_CATS.map(([key, label, hint]) => ({ key, label, hint, items: jobs.filter((j) => jobCat(j) === key) }));
   const groupsHtml = groups.some((g) => g.items.length)
-    ? groups.map((g) => `
+    ? groups.map((g) => {
+      const all = sortJobs(g.items);
+      const pages = Math.max(1, Math.ceil(all.length / JOB_PER_PAGE));
+      const cur = Math.min(Math.max(1, S.jobPage[g.key] || 1), pages);   // 任务被清理后页码自动收回
+      S.jobPage[g.key] = cur;
+      const slice = all.slice((cur - 1) * JOB_PER_PAGE, cur * JOB_PER_PAGE);
+      const more = all.length > JOB_PER_PAGE ? `<span class="dim">先看 ${JOB_PER_PAGE} 条，用页码翻</span>` : '';
+      return `
       <div class="job-group ${g.items.length ? '' : 'empty-grp'}">
-        <div class="job-group-head"><b>${esc(g.label)}</b><span class="tag">${g.items.length}</span><span class="dim">${esc(g.hint)}</span></div>
-        ${g.items.length ? `<div class="jobs">${g.items.map(jobRow).join('')}</div>` : '<div class="job-none">暂无任务</div>'}
-      </div>`).join('')
+        <div class="job-group-head"><b>${esc(g.label)}</b><span class="tag">${g.items.length}</span><span class="dim">${esc(g.hint)}</span>${more}</div>
+        ${g.items.length ? `<div class="jobs">${slice.map(jobRow).join('')}</div>${jobPager(g.key, all.length, cur)}` : '<div class="job-none">暂无任务</div>'}
+      </div>`;
+    }).join('')
     : '<div class="empty">队列是空的。去「分镜」点生成，任务会出现在这里。</div>';
   return `
   <div class="stage-head">
@@ -1445,7 +1559,7 @@ function renderFinal() {
 
   ${p.final ? `
   <div class="final-box">
-    <video src="/media/${p.id}/${p.final.file}" controls playsinline preload="metadata"></video>
+    <video src="/media/${p.id}/${p.final.file}" controls playsinline preload="auto"></video>
     <div class="final-meta">
       <span class="chip ok">最后合成 ${esc((p.final.created || '').slice(11))}</span>
       <span>时长 ${fmt(p.final.dur)}</span>
@@ -1453,6 +1567,7 @@ function renderFinal() {
       <span class="dim">${p.final.reencoded ? '已统一规格重编码' : '无损直拼'}</span>
       <a class="btn sm" style="margin-left:auto;text-decoration:none" href="/media/${p.id}/${p.final.file}" download>下载 mp4</a>
     </div>
+    <p class="hint" style="margin-top:6px">上方绿线是<b>已经下载到本地</b>的范围：绿线以内可以随意拖动观看，绿线以外还在下载；不必等整段下完就能先看前面的部分。</p>
   </div>` : '<div class="empty">还没合成。先把镜头生成齐，再点右上「合成成片」。</div>'}
 
   <div class="card" style="margin-top:14px">
@@ -1630,6 +1745,14 @@ function onAction(e, el) {
   if (act === 'batch') return batchAll();
   if (act === 'refresh') return refreshState().then(renderWork);
   if (act === 'canceljob') return cancelJob(el.dataset.jid);
+  if (act === 'jobpage') {
+    const g = el.dataset.g;
+    const n = Number(el.dataset.n) || 1;
+    if (!g) return;
+    if (!S.jobPage) S.jobPage = {};
+    S.jobPage[g] = Math.max(1, n);
+    return renderWork();
+  }
   if (act === 'genclose') return closeModal();
   if (act === 'jsonspec') return showSpecModal();
   if (act === 'importscript') return showImportModal();
@@ -1769,6 +1892,19 @@ function onAction(e, el) {
   if (act === 'libreset') { LIB.cat = ''; LIB.q = ''; LIB.type = ''; const s = $('#libSearch'); if (s) s.value = ''; const t = $('#libType'); if (t) t.value = ''; return loadLibrary(); }
   if (act === 'librefresh') return loadLibrary();
   if (act === 'libupload') return libUploadPick();
+  if (act === 'uploadgo') return libUploadGo();
+  if (act === 'itemedit') {
+    const rel = el.dataset.rel || (LIB.sel && LIB.sel.rel);
+    const it = (LIB.items || []).find((x) => x.rel === rel) || LIB.sel;
+    if (it) openItemEdit(it);
+    return;
+  }
+  if (act === 'itsave') return libSaveItem(el.dataset.rel);
+  if (act === 'zoomimg') {
+    const src = el.dataset.src || el.getAttribute('src') || '';
+    if (src) previewMedia(src, el.dataset.name || '图片', 'image');
+    return;
+  }
   if (act === 'libmkdir') return libMkdir();
   if (act === 'libingest') return libIngest();
   if (act === 'libapply') {
@@ -2014,7 +2150,11 @@ async function showGenModal(sid) {
       return;
     }
     if (ff) {
-      el.innerHTML = `从首帧起手（I2VA）：<img src="${esc(ff)}" style="height:44px;vertical-align:middle;border-radius:6px">`;
+      el.innerHTML = `从首帧起手（I2VA）：
+        <button class="genthumb" data-act="zoomimg" data-src="${esc(ff)}" data-name="本镜首帧" title="点开看大图">
+          <img src="${esc(ff)}" alt="">
+          <span>点开看大图</span>
+        </button>`;
     } else if (refs.length) {
       el.innerHTML = refs.length === 1
         ? `本镜没有首帧，会用「${names}」当起手画面`
@@ -2617,8 +2757,10 @@ function previewAsset(rel) {
   else if (it.type === 'image') view.innerHTML = `<img src="${it.url}" alt="" draggable="true" data-asset-rel="${esc(it.rel)}" title="可以直接拖到画布节点上">`;
   else if (it.type === 'audio') view.innerHTML = `<audio src="${it.url}" controls></audio>`;
   else view.innerHTML = '<div class="dim" style="padding:30px">这个格式没法预览，可以直接下载</div>';
+  hookVideos(view);
   $('#assetMeta').innerHTML = `<b>${esc(libTitle(it))}</b>
-    <span>${esc(it.cat || '未分类')} · ${TYPE_LABEL[it.type] || it.type} · ${sizeLabel(it.size)}${it.dur ? ` · ${clock(it.dur)}` : ''}</span>`;
+    <span>${esc(it.cat || '未分类')} · ${TYPE_LABEL[it.type] || it.type} · ${sizeLabel(it.size)}${it.dur ? ` · ${clock(it.dur)}` : ''}</span>
+    ${it.id ? `<span class="aid" title="素材 id：改名、换分类都不会变，按它引用不会丢图">ID ${esc(it.id)}</span>` : ''}`;
   const hasShot = !!(S.project && (S.project.shots || []).length);
   const hasChar = !!(S.project && (S.project.characters || []).length);
   const mine = LIB.scope !== 'public';
@@ -2630,6 +2772,8 @@ function previewAsset(rel) {
     `<button class="btn sm ghost" data-act="libapply" data-target="bg" ${isImg ? '' : 'disabled'}>设为背景</button>`,
     `<a class="btn sm ghost" href="${it.url}" download="${esc(it.name)}" style="text-decoration:none">下载</a>`,
   ];
+  const canEdit = mine || LIB.canEdit;
+  if (canEdit) acts.push('<button class="btn sm ghost" data-act="itemedit" data-rel="' + esc(it.rel) + '">改名 / 换分类</button>');
   if (mine) {
     acts.push('<button class="btn sm ghost" data-act="libsubmit">提交到公共库</button>');
     acts.push('<button class="btn sm ghost" data-act="libmove">移动分类</button>');
@@ -2649,6 +2793,7 @@ function previewMedia(url, name, type) {
   view.innerHTML = type === 'video'
     ? `<video src="${url}" controls autoplay playsinline></video>`
     : `<img src="${url}" alt="">`;
+  hookVideos(view);
   $('#assetMeta').innerHTML = `<b>${esc(name)}</b><span>项目素材 · 点击空白处或 ✕ 关闭</span>`;
   $('#assetActs').innerHTML = `
     <a class="btn sm ghost" href="${url}" download="${esc(name)}" style="text-decoration:none">下载</a>
@@ -2668,29 +2813,111 @@ function libUploadPick() {
   inp.type = 'file';
   inp.multiple = true;
   inp.accept = 'video/*,image/*,audio/*';
-  inp.onchange = async () => {
+  inp.onchange = () => {
     const files = Array.from(inp.files || []);
     if (!files.length) return;
-    // 先挂本地预览占位卡：大视频上传要好几秒，没有占位就像「点了没反应」
-    LIB.pending = files.map((f) => ({
-      url: URL.createObjectURL(f), name: f.name, scope: LIB.scope, cat: LIB.cat || '',
-    }));
-    renderLibrary();
-    try {
-      for (const f of files) await libUpload(f);
-      toast(`已上传 ${files.length} 个素材`);
-    } catch (e) { toast('上传失败：' + e.message, true); }
-    LIB.pending.forEach((p) => { try { URL.revokeObjectURL(p.url); } catch (err) { /* ignore */ } });
-    LIB.pending = [];
-    await loadLibrary();
+    LIB.upQueue = files;
+    // 传之前先问一句：叫什么、放哪个分类。默认给出原文件名，改不改都行。
+    const one = files.length === 1;
+    const dflt = one ? files[0].name.replace(/\.[^.]+$/, '')
+      : String(S.project?.name || '').trim() || '';
+    openModal('从本地导入', `
+      <div class="it-edit">
+        <div class="it-edit-files">${files.map((f) => `<span class="chip">${esc(f.name)}<i>${sizeLabel(f.size)}</i></span>`).join('')}</div>
+        <label class="lbl">名称${one ? '' : '（多张会自动加 -1 -2 后缀）'}
+          <input class="input" id="upName" value="${esc(dflt)}" maxlength="40"
+                 placeholder="${one ? '留空 = 沿用原文件名' : '留空 = 各自沿用原文件名'}">
+        </label>
+        <label class="lbl">放进哪个分类
+          <input class="input" id="upCat" list="upCatList" value="${esc(LIB.cat || '')}"
+                 placeholder="留空 = 未分类；写一个新名字会自动建分类">
+          <datalist id="upCatList">${(LIB.cats || []).map((c) => `<option value="${esc(c)}"></option>`).join('')}</datalist>
+        </label>
+        <p class="hint">分类就是资产库左侧那一列，之后随时能改名或换分类，素材 ID 不会变。</p>
+        <div class="row" style="justify-content:flex-end;margin-top:10px">
+          <button class="btn ghost" data-act="genclose">取消</button>
+          <button class="btn primary" data-act="uploadgo">开始上传</button>
+        </div>
+      </div>`);
   };
   inp.click();
 }
 
-async function libUpload(file, scope, cat) {
+async function libUploadGo() {
+  const files = LIB.upQueue || [];
+  if (!files.length) return closeModal();
+  const raw = ($('#upName')?.value || '').trim();
+  const cat = ($('#upCat')?.value || '').trim();
+  LIB.upQueue = [];
+  closeModal();
+  // 先挂本地预览占位卡：大视频上传要好几秒，没有占位就像「点了没反应」
+  LIB.pending = files.map((f) => ({
+    url: URL.createObjectURL(f), name: f.name, scope: LIB.scope, cat,
+  }));
+  renderLibrary();
+  try {
+    for (let i = 0; i < files.length; i++) {
+      const f = files[i];
+      const ext = (f.name.match(/\.[^.]+$/) || [''])[0];
+      const nm = raw ? (files.length > 1 ? `${raw}-${i + 1}${ext}` : `${raw}${ext}`) : f.name;
+      await libUpload(f, LIB.scope, cat, nm);
+    }
+    if (cat) LIB.cat = cat;   // 传完直接停在目标分类，看得见成果
+    toast(`已上传 ${files.length} 个素材`);
+  } catch (e) { toast('上传失败：' + e.message, true); }
+  LIB.pending.forEach((x) => { try { URL.revokeObjectURL(x.url); } catch (err) { /* ignore */ } });
+  LIB.pending = [];
+  await loadLibrary();
+}
+
+/* 改名 / 换分类：id 跟着文件名的 uid 前缀走，改名不动它 */
+function openItemEdit(it, opt) {
+  if (!it) return;
+  const o = opt || {};
+  LIB.sel = it;
+  const cats = LIB.cats || [];
+  openModal('改名 / 换分类', `
+    <div class="it-edit">
+      <div class="it-edit-id">素材 ID <b>${esc(it.id || '—')}</b>
+        <span class="dim">ID 固定不变：项目里已经用到这张图的地方，改名后照旧生效</span></div>
+      <label class="lbl">名字
+        <input class="input" id="itName" value="${esc(o.name ?? libTitle(it))}" maxlength="40" placeholder="例如 光崽-坐下">
+      </label>
+      <label class="lbl">放进哪个分类
+        <input class="input" id="itCat" list="itCatList" value="${esc(o.cat ?? it.cat ?? '')}"
+               placeholder="留空 = 未分类；写一个新名字会自动建分类">
+        <datalist id="itCatList">${cats.map((c) => `<option value="${esc(c)}"></option>`).join('')}</datalist>
+      </label>
+      <p class="hint">分类就是资产库左侧那一列；改完立即生效，不用重新上传。</p>
+      <div class="row" style="justify-content:flex-end;margin-top:10px">
+        <button class="btn ghost" data-act="genclose">取消</button>
+        <button class="btn primary" data-act="itsave" data-rel="${esc(it.rel)}">保存</button>
+      </div>
+    </div>`);
+  setTimeout(() => { const el = $('#itName'); if (el) { el.focus(); el.select(); } }, 60);
+}
+
+async function libSaveItem(rel) {
+  const it = (LIB.items || []).find((x) => x.rel === rel) || LIB.sel;
+  const name = ($('#itName')?.value || '').trim();
+  const cat = ($('#itCat')?.value || '').trim();
+  if (!name) return toast('名字不能为空', true);
+  try {
+    const r = await api('/api/library/rename', {
+      method: 'POST', body: { rel: (it && it.rel) || rel, name, cat, scope: LIB.scope },
+    });
+    closeModal();
+    closeAssetModal();
+    LIB.cat = '';      // 分类可能变了，回「全部」看结果，免得停在旧分类看空
+    await loadLibrary();
+    toast(`已保存：${r.title}${r.cat ? ' · ' + r.cat : ' · 未分类'}`);
+  } catch (e) { toast(e.message, true); }
+}
+
+async function libUpload(file, scope, cat, name) {
   const sc = scope || LIB.scope;
   if (sc === 'public' && !LIB.canEdit) throw new Error('公共资产库由管理员维护，请切到「我的」上传');
-  const qs = new URLSearchParams({ scope: sc, cat: cat !== undefined ? cat : (LIB.cat || ''), name: file.name });
+  const qs = new URLSearchParams({ scope: sc, cat: cat !== undefined ? cat : (LIB.cat || ''), name: name || file.name });
   const r = await fetch('/api/library/upload?' + qs.toString(), { method: 'POST', body: file });
   const d = await r.json().catch(() => ({ ok: false, error: '返回不是 JSON' }));
   if (!d.ok) throw new Error(d.error || '上传失败');
@@ -2790,11 +3017,14 @@ function assetSheet(rel) {
   const bgName = scriptRefName('bg');
   const row = (act, label, sub, dis) => `<button class="asheet-row" data-act="${act}" data-rel="${esc(it.rel)}" ${dis ? 'disabled' : ''}>
       <b>${esc(label)}</b><small>${esc(sub)}</small></button>`;
+  const canEdit = LIB.scope !== 'public' || LIB.canEdit;
   openModal('这个素材怎么用', `
     <div class="asheet">
       <div class="asheet-top">
-        ${isImg ? `<img src="${it.url}" alt="">` : `<span class="asheet-ph">${it.type === 'audio' ? '♪' : '▣'}</span>`}
-        <div><b>${esc(libTitle(it))}</b><small>${esc(it.cat || '未分类')} · ${TYPE_LABEL[it.type] || it.type} · ${sizeLabel(it.size)}</small></div>
+        ${isImg ? `<img src="${it.url}" alt="" data-act="zoomimg" data-src="${esc(it.url)}" data-name="${esc(libTitle(it))}" title="点开看大图">` : `<span class="asheet-ph">${it.type === 'audio' ? '♪' : '▣'}</span>`}
+        <div><b>${esc(libTitle(it))}</b>
+          <small>${esc(it.cat || '未分类')} · ${TYPE_LABEL[it.type] || it.type} · ${sizeLabel(it.size)}</small>
+          ${it.id ? `<small class="aid">ID ${esc(it.id)}</small>` : ''}</div>
       </div>
       ${row('libuse-still', '设为角色定妆图', hasChar ? '挂到当前角色做外貌基准' : `会新建角色「${roleName || libTitle(it)}」`, !isImg)}
       ${row('libuse-state', '加为角色状态图', '三视图 / 质感参考，不动定妆图', !isImg || !hasChar)}
@@ -2802,9 +3032,11 @@ function assetSheet(rel) {
       ${row('libuse-frame', '设为当前镜首帧', hasShot ? 'I2VA 从这张图起手' : '先加一个镜头', !isImg || !hasShot)}
       <div class="asheet-acts">
         <button class="btn sm ghost" data-act="libitem" data-rel="${esc(it.rel)}">看大图</button>
+        ${canEdit ? `<button class="btn sm ghost" data-act="itemedit" data-rel="${esc(it.rel)}">改名 / 换分类</button>` : ''}
         ${LIB.scope === 'public' ? '' : `<a class="btn sm ghost" href="${it.url}" download="${esc(it.name)}" style="text-decoration:none">下载</a>`}
       </div>
-      <p class="asheet-tip">手机上拖不动是正常的（触屏浏览器没有拖放），用这里选就行；电脑上也可以直接拖到画布节点。</p>
+      <p class="asheet-tip">手机上拖不动是正常的（触屏浏览器没有拖放），用这里选就行；电脑上也可以直接拖到画布节点。
+        改名只改显示名，ID 不变，所以已经用到项目里的图不会因为改名而失效。</p>
     </div>`);
 }
 

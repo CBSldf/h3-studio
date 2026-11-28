@@ -1177,3 +1177,59 @@ body.light .cast-state-add{border-color:rgba(0,0,0,.16);background:rgba(0,0,0,.0
   .q-list{max-height:50vh}
   .acct-card{width:calc(100vw - 32px)}
 }
+
+/* ─────────────── 视频加载进度（成片 / 候选 take / 资产库预览共用） ─────────────── */
+.vid-host{position:relative}
+.vid-load{position:absolute;left:0;right:0;top:0;z-index:6;pointer-events:none}
+.vid-load-bar{height:3px;background:rgba(255,255,255,.14)}
+.vid-load-bar > i{display:block;height:100%;width:0;background:var(--ok);transition:width .3s ease}
+.vid-load-txt{display:flex;align-items:center;gap:6px;width:max-content;max-width:100%;
+  padding:4px 9px;border-radius:0 0 9px 0;font-size:11px;line-height:1.4;color:#eaf0fa;
+  background:rgba(10,13,20,.72);backdrop-filter:blur(6px)}
+.vid-load .vid-dot{width:6px;height:6px;border-radius:50%;background:var(--ok);
+  box-shadow:0 0 0 0 rgba(127,216,143,.55);animation:vidPulse 1.4s infinite}
+@keyframes vidPulse{0%{box-shadow:0 0 0 0 rgba(127,216,143,.5)}70%{box-shadow:0 0 0 7px rgba(127,216,143,0)}100%{box-shadow:0 0 0 0 rgba(127,216,143,0)}}
+.vid-load.full .vid-load-txt{opacity:0;transition:opacity .5s .8s}
+.vid-load.full .vid-dot{animation:none}
+.vid-load.err{pointer-events:auto;cursor:pointer}
+.vid-load.err .vid-load-bar{display:none}
+.vid-load.err .vid-load-txt{background:rgba(60,14,14,.88);color:#ffb4a8}
+.vid-load.err .vid-dot{background:var(--danger)}
+
+/* ─────────────── 产线分页（一栏最多 3 条） ─────────────── */
+.pg{display:flex;align-items:center;gap:5px;flex-wrap:wrap;margin-top:10px}
+.pg-btn{min-width:28px;height:26px;padding:0 8px;border-radius:8px;border:1px solid var(--line);
+  background:var(--panel2);color:var(--muted);font-size:12px;line-height:1}
+.pg-btn:hover:not(:disabled){border-color:var(--accent);color:var(--accent)}
+.pg-btn.on{background:var(--accent);border-color:var(--accent);color:#1b1305;font-weight:600}
+.pg-btn:disabled{opacity:.32;cursor:default}
+.pg-gap{color:var(--dim);padding:0 2px;font-size:12px}
+.pg-total{margin-left:auto;font-size:10.5px;color:var(--dim)}
+
+/* ─────────────── 首帧缩略图（可点开看大图） ─────────────── */
+.genthumb{display:inline-flex;flex-direction:column;align-items:center;gap:2px;vertical-align:middle;
+  margin-left:4px;padding:2px;border-radius:8px;border:1px solid var(--line);background:var(--panel2)}
+.genthumb img{display:block;height:46px;border-radius:6px}
+.genthumb span{font-size:9.5px;color:var(--muted)}
+.genthumb:hover{border-color:var(--accent)}
+.genthumb:hover span{color:var(--accent)}
+
+/* ─────────────── 素材 ID / 改名弹窗 ─────────────── */
+.aid{display:inline-block;margin-top:2px;padding:1px 6px;border-radius:6px;border:1px solid var(--line);
+  font-size:10px;letter-spacing:.4px;color:var(--dim);font-family:ui-monospace,Menlo,Consolas,monospace}
+.it-edit{display:flex;flex-direction:column;gap:12px;min-width:min(420px,78vw)}
+.it-edit-id{display:flex;flex-direction:column;gap:2px;padding:9px 11px;border-radius:10px;
+  background:var(--panel2);border:1px solid var(--line);font-size:11.5px;color:var(--muted)}
+.it-edit-id b{color:var(--txt);font-family:ui-monospace,Menlo,Consolas,monospace;letter-spacing:.5px}
+.it-edit-id .dim{font-size:10.5px;line-height:1.5}
+.it-edit-files{display:flex;flex-wrap:wrap;gap:6px;max-height:96px;overflow:auto}
+.it-edit-files .chip{display:inline-flex;gap:6px;align-items:center}
+.it-edit-files .chip i{font-style:normal;color:var(--dim);font-size:10px}
+.asheet-top img{cursor:zoom-in}
+.asheet-top .aid{margin-top:4px}
+/* 改名 / 上传弹窗里的标签要竖排：.lbl 默认是横排 flex，输入框 width:100% 会把文字挤成竖条 */
+.it-edit .lbl{display:flex;flex-direction:column;align-items:stretch;gap:5px}
+.it-edit .lbl .input{width:100%}
+/* 画布上的小缩略视频：只留细进度条，不显示文字 */
+.vid-load.mini .vid-load-txt{display:none}
+.vid-load.mini .vid-load-bar{height:2px}

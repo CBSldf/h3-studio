@@ -2310,6 +2310,30 @@ def lib_title(fname: str) -> str:
     return (stem or Path(fname or "").name or "素材")[:40]
 
 
+def clean_disp(name: str, fallback: str = "") -> str:
+    """素材显示名专用的清洗：比 clean_name 宽松，保留中文、·、括号这些正常的取名符号，
+    只挡掉文件名里真会出问题的字符（/ \\ : * ? " < > |）。空格换成短横，看着更像名字。
+    """
+    s = (name or "").strip()
+    s = re.sub(r"[\\/:*?\"<>|\x00-\x1f]+", "", s)
+    s = re.sub(r"\s+", "-", s)
+    s = re.sub(r"-{2,}", "-", s)
+    # 「A · B」这种用间隔号分段的写法保留下来，别变成 A-·-B
+    s = s.replace("-·-", "·").replace("·-", "·").replace("-·", "·")
+    s = s.strip(".-· ")
+    return s[:48] or fallback
+
+
+def lib_aid(fname: str) -> str:
+    """素材稳定 id：就是落盘时给文件名加的那段 uid 前缀（a2984c_光崽-坐下.jpg → a2984c）。
+
+    改名只换前缀后面的部分，id 不变 —— 所以「改名」不会让任何按 id 记下的引用失效，
+    同一个 id 也可能带着不同分类的路径，检索靠 id 就不会因为挪目录而找不到。
+    """
+    m = re.match(r"^([0-9a-f]{5,8})_", fname or "", re.I)
+    return m.group(1) if m else ""
+
+
 def state_label(src: Path, char_name: str = "") -> str:
     """状态图默认名字：从文件名推，光崽-坐下.jpg → 坐下。
     先去掉角色名前缀，再去掉结尾的序号，实在推不出来才退回「状态」。
@@ -2379,6 +2403,9 @@ def lib_scan(cat: str = "", q: str = "", typ: str = "",
             poster = ""
         out.append({
             "rel": rel, "name": f.name, "title": lib_title(f.name), "cat": first, "type": kind,
+            # id 与 rel 分开：rel 是「现在这个文件在哪」，id 是「这张素材是谁」。
+            # 改名 / 换分类只会改 rel，id 永远不变，按 id 记录引用就不会丢图。
+            "id": lib_aid(f.name) or hashlib.sha1(rel.encode("utf-8")).hexdigest()[:8],
             "size": st.st_size, "mtime": int(st.st_mtime),
             "url": url, "poster": poster, "scope": scope,
             "dur": meta.get("dur", 0), "w": meta.get("w", 0), "h": meta.get("h", 0),
@@ -3541,8 +3568,8 @@ class Handler(BaseHTTPRequestHandler):
             root = lib_root_for(scope, me)
 
             if action == "upload" and method == "POST":
-                cat = clean_name(qs.get("cat", [""])[0], "")
-                name = clean_name(qs.get("name", ["asset.bin"])[0], "asset.bin")
+                cat = clean_disp(qs.get("cat", [""])[0], "")
+                name = clean_disp(qs.get("name", ["asset.bin"])[0], "asset.bin")
                 dest_dir = safe_child(root, cat) if cat else root
                 dest_dir.mkdir(parents=True, exist_ok=True)
                 n = int(self.headers.get("Content-Length") or 0)
@@ -3634,6 +3661,37 @@ class Handler(BaseHTTPRequestHandler):
                     return self.err("目标分类已有同名文件")
                 shutil.move(str(src), str(dest))
                 return self.json_out({"ok": True, "rel": lib_rel(dest, root),
+                                      "cats": lib_categories(root)})
+            if action == "rename" and method == "POST":
+                # 改名 / 换分类：只动 uid 前缀后面的部分，前缀（= 素材 id）原样保留，
+                # 所以改名后工程里所有按这张图记下的引用都还在，不会「改个名就找不到图」。
+                src = safe_child(root, body.get("rel") or "")
+                if not src.is_file():
+                    return self.err("文件不存在", 404)
+                raw = (body.get("name") or "").strip()
+                if not raw:
+                    return self.err("名字不能为空")
+                ext = src.suffix
+                stem = raw[:-len(ext)] if ext and raw.lower().endswith(ext.lower()) else raw
+                stem = clean_disp(stem, "")
+                if not stem:
+                    return self.err("名字不能为空")
+                cat = clean_disp(body.get("cat") if body.get("cat") is not None else "", "")
+                dest_dir = safe_child(root, cat) if cat else root
+                dest_dir.mkdir(parents=True, exist_ok=True)
+                # 老素材（文件名没有 uid 前缀）改名时顺手补一个 id，从这次起它也有稳定 id
+                aid = lib_aid(src.name) or uid("a", 5)
+                dest = dest_dir / f"{aid}_{stem}{ext}"
+                if dest.resolve() != src.resolve():
+                    if dest.exists():
+                        return self.err("目标分类里已经有同名素材，换个名字再试")
+                    shutil.move(str(src), str(dest))
+                rel2 = lib_rel(dest, root)
+                LIB_META.pop(str(src), None)
+                return self.json_out({"ok": True, "rel": rel2, "id": aid,
+                                      "title": lib_title(dest.name),
+                                      "cat": rel2.split("/")[0] if "/" in rel2 else "",
+                                      "url": lib_url(rel2, scope),
                                       "cats": lib_categories(root)})
             if action == "delete" and method == "POST":
                 src = safe_child(root, body.get("rel") or "")
