@@ -558,10 +558,11 @@ function nodeCard(k) {
 function renderNodes() {
   const box = $('#nodes');
   if (!box || !S.project) return;
+  const flow = phoneFlow();     // 手机上是竖排列表，不需要绝对坐标
   box.innerHTML = STAGES.map(([k]) => {
     const pos = (S.canvas.pos && S.canvas.pos[k]) || { x: 140, y: 130 };
-    return `<div class="node ${S.drawer && S.stage === k ? 'on' : ''}" data-stage="${k}"
-      style="left:${pos.x}px;top:${pos.y}px">${nodeCard(k)}</div>`;
+    const at = flow ? '' : ` style="left:${pos.x}px;top:${pos.y}px"`;
+    return `<div class="node ${S.drawer && S.stage === k ? 'on' : ''}" data-stage="${k}"${at}>${nodeCard(k)}</div>`;
   }).join('');
 }
 
@@ -749,9 +750,20 @@ function closeDrawer() {
 }
 
 /* ── 画布平移 / 缩放 ── */
+/* 手机竖屏不用「自由画布」那套：屏幕只有 390px，六张卡缩到 38% 后字全糊，
+   手指一划还容易把画布拖走。窄屏改成竖向卡片流，交给浏览器原生滚动。 */
+const PHONE_MQ = window.matchMedia('(max-width: 700px)');
+function phoneFlow() { return PHONE_MQ.matches; }
+
 function applyWorld() {
   const world = $('#world');
   if (!world) return;
+  if (phoneFlow()) {
+    world.style.transform = 'none';
+    const pct = $('#zoomPct');
+    if (pct) pct.textContent = '100%';
+    return;
+  }
   world.style.transform = `translate(${S.canvas.panX}px, ${S.canvas.panY}px) scale(${S.canvas.zoom})`;
   const pct = $('#zoomPct');
   if (pct) pct.textContent = Math.round(S.canvas.zoom * 100) + '%';
@@ -856,6 +868,7 @@ function startNodeDrag(ev, el) {
   const sx = ev.clientX, sy = ev.clientY, ox = pos.x, oy = pos.y;
   let moved = false;
   el.classList.add('dragging');
+  let done = false;
   const move = (e) => {
     const dx = (e.clientX - sx) / z, dy = (e.clientY - sy) / z;
     if (Math.abs(dx) + Math.abs(dy) > 3) moved = true;
@@ -866,8 +879,11 @@ function startNodeDrag(ev, el) {
     drawWires();
   };
   const up = () => {
+    if (done) return;
+    done = true;
     window.removeEventListener('pointermove', move);
     window.removeEventListener('pointerup', up);
+    window.removeEventListener('pointercancel', up);
     el.classList.remove('dragging');
     if (moved) {
       saveLayout(S.canvas.pos);
@@ -877,6 +893,9 @@ function startNodeDrag(ev, el) {
   };
   window.addEventListener('pointermove', move);
   window.addEventListener('pointerup', up);
+  // 触屏上浏览器会把手势判成滚动并直接发 pointercancel（没有 pointerup），
+  // 漏掉这个监听就会留下拖拽状态，之后点节点变成拖节点。
+  window.addEventListener('pointercancel', up);
   ev.preventDefault();
 }
 
@@ -885,18 +904,23 @@ function startPan(ev) {
   const px = S.canvas.panX, py = S.canvas.panY;
   const canvas = $('#canvas');
   canvas.classList.add('panning');
+  let done = false;
   const move = (e) => {
     S.canvas.panX = px + (e.clientX - sx);
     S.canvas.panY = py + (e.clientY - sy);
     applyWorld();
   };
   const up = () => {
+    if (done) return;
+    done = true;
     window.removeEventListener('pointermove', move);
     window.removeEventListener('pointerup', up);
+    window.removeEventListener('pointercancel', up);
     canvas.classList.remove('panning');
   };
   window.addEventListener('pointermove', move);
   window.addEventListener('pointerup', up);
+  window.addEventListener('pointercancel', up);
   ev.preventDefault();
 }
 
@@ -1290,7 +1314,7 @@ function boardCard(s, i) {
 /* 产线任务分组分页：一栏最多显示 3 条，超出的用页码翻。
    任务多的时候整页会拉得很长，翻页比一直滚更接近大家熟悉的列表交互。 */
 const JOB_PER_PAGE = 3;
-const JOB_ORDER = { running: 0, queued: 1, error: 2, done: 3 };
+const JOB_ORDER = { running: 0, queued: 1, error: 2, canceled: 3, done: 4 };
 
 function sortJobs(items) {
   // 在跑的排最前，排队的其次，失败的排第三（要人处理），已完成的垫底
@@ -1331,6 +1355,9 @@ function jobPager(key, total, cur) {
 function renderLine() {
   const c = (S.state && S.state.comfy) || {};
   const jobs = (S.state && S.state.jobs) || [];
+  const nQueued = jobs.filter((j) => j.status === 'queued').length;
+  const nRun = jobs.filter((j) => j.status === 'running').length;
+  const nDead = jobs.filter((j) => ['done', 'error', 'canceled'].includes(j.status)).length;
   if (!S.jobPage) S.jobPage = {};
   const groups = JOB_CATS.map(([key, label, hint]) => ({ key, label, hint, items: jobs.filter((j) => jobCat(j) === key) }));
   const groupsHtml = groups.some((g) => g.items.length)
@@ -1350,8 +1377,12 @@ function renderLine() {
     : '<div class="empty">队列是空的。去「分镜」点生成，任务会出现在这里。</div>';
   return `
   <div class="stage-head">
-    <div><h1>产线</h1><p>单卡串行：同一时刻只跑一个视频，避免抢显存。任务按顺序推进，进度来自 ComfyUI 的真实采样步数。</p></div>
-    <div class="row"><button class="btn ghost" data-act="refresh">刷新</button></div>
+    <div><h1>产线</h1><p>单卡串行：同一时刻只跑一个视频，避免抢显存。同一镜重复提交会顶掉还没开跑的旧任务，不用手动一条条清。</p></div>
+    <div class="row">
+      ${nQueued ? `<button class="btn ghost" data-act="clearqueue">清空排队（${nQueued}）</button>` : ''}
+      ${nDead ? `<button class="btn ghost" data-act="prunejobs">清理记录（${nDead}）</button>` : ''}
+      <button class="btn ghost" data-act="refresh">刷新</button>
+    </div>
   </div>
 
   <div class="card">
@@ -1368,14 +1399,15 @@ function renderLine() {
   </div>
 
   <div class="card">
-    <h3>任务队列 <span class="tag">${jobs.length} 条</span> <span class="hint" style="font-weight:400">按类型分组</span></h3>
+    <h3>任务队列 <span class="tag">${jobs.length} 条</span>
+      <span class="hint" style="font-weight:400">在跑 ${nRun} · 排队 ${nQueued}</span></h3>
     ${groupsHtml}
   </div>`;
 }
 
 function jobRow(j) {
-  const st = { queued: '排队', running: '运行', done: '完成', error: '失败' }[j.status] || j.status;
-  const cls = { running: 'running', done: 'done', error: 'error' }[j.status] || '';
+  const st = { queued: '排队', running: '运行', done: '完成', error: '失败', canceled: '已取消' }[j.status] || j.status;
+  const cls = { running: 'running', done: 'done', error: 'error', canceled: 'canceled' }[j.status] || '';
   const chip = { queued: 'warn', running: 'run', done: 'ok', error: 'err' }[j.status] || '';
   const canCancel = j.status === 'running' || j.status === 'queued';
   const posChip = j.status === 'queued' && j.pos
@@ -1383,6 +1415,11 @@ function jobRow(j) {
   const queueMeta = j.status === 'queued'
     ? `<span class="q-eta">前方 ${j.ahead ?? 0} 个任务${j.eta_sec ? ` · 约 ${humanWait(j.eta_sec)} 后开始` : ' · 下一个就跑'}</span>`
     : '';
+  const acts = j.status === 'queued'
+    ? `<button class="btn sm ghost" data-act="canceljob" data-jid="${j.id}">移出队列</button>`
+    : (j.status === 'running'
+      ? `<button class="btn sm ghost" data-act="canceljob" data-jid="${j.id}">中断</button>`
+      : (j.status === 'error' ? `<button class="btn sm ghost" data-act="retryjob" data-jid="${j.id}">重试</button>` : ''));
   return `
   <div class="job ${cls}" data-jid="${j.id}">
     <div class="job-head">
@@ -1390,12 +1427,13 @@ function jobRow(j) {
       ${posChip}
       <span class="job-title">${esc(j.title)}</span>
       <span class="dim" style="font-size:11px">${Math.round(j.progress || 0)}%</span>
-      ${canCancel ? `<button class="btn sm ghost" data-act="canceljob" data-jid="${j.id}">中断</button>` : ''}
+      ${canCancel || j.status === 'error' ? acts : ''}
     </div>
     <div class="bar"><i style="width:${j.progress || 0}%"></i></div>
     <div class="job-meta">
       ${j.status === 'queued' ? '' : `<span>${esc(j.phase || '')}</span>`}
       ${queueMeta}
+      ${j.superseded ? `<span>顶掉了 ${j.superseded} 个重复请求</span>` : ''}
       ${j.started ? `<span>开始 ${esc(j.started.slice(11))}</span>` : ''}
       ${j.elapsed ? `<span>耗时 ${Math.round(j.elapsed)}s</span>` : ''}
       ${j.status === 'running' && j.est ? `<span>预计 ${Math.round(j.est)}s</span>` : ''}
@@ -1543,45 +1581,112 @@ function renderFix() {
 }
 
 /* ───────────────────────────── ⑥ 成片 ───────────────────────────── */
+/* 每一镜这一次用哪一条 take：默认跟随「采用」，下拉改的是本次合成，不动分镜的采用状态。
+   如果用户在修片页换了「采用」，而这里还没手动挑过，就跟着换过去。 */
+function finalPickState() {
+  const p = S.project;
+  if (!S.finalPick) S.finalPick = {};
+  if (!S.finalPickBase) S.finalPickBase = {};
+  (p.shots || []).forEach((s) => {
+    const ids = (s.takes || []).map((t) => t.id);
+    if (!ids.length) { delete S.finalPick[s.id]; delete S.finalPickBase[s.id]; return; }
+    const has = (id) => !!id && ids.indexOf(id) >= 0;
+    const prev = S.finalPickBase[s.id];
+    if (prev && prev !== s.active_take && S.finalPick[s.id] === prev && has(s.active_take)) {
+      S.finalPick[s.id] = s.active_take;
+    }
+    S.finalPickBase[s.id] = s.active_take;
+    if (!has(S.finalPick[s.id])) {
+      S.finalPick[s.id] = has(s.active_take) ? s.active_take : ids[ids.length - 1];
+    }
+  });
+  return S.finalPick;
+}
+
 function renderFinal() {
   const p = S.project;
   const shots = p.shots || [];
-  const ready = shots.filter((s) => s.active_take);
-  const total = ready.reduce((n, s) => {
-    const t = s.takes.find((x) => x.id === s.active_take);
+  const fins = p.finals || [];
+  const curId = (p.final || {}).id;
+  const cur = fins.find((f) => f.id === curId) || p.final || fins[0] || null;
+  const view = fins.find((f) => f.id === S.finalView) || cur;
+  const picks = finalPickState();
+  const picked = shots.filter((s) => picks[s.id]);
+  const total = picked.reduce((n, s) => {
+    const t = (s.takes || []).find((x) => x.id === picks[s.id]);
     return n + ((t && t.dur) || 0);
   }, 0);
+  const dirty = picked.some((s) => picks[s.id] !== s.active_take);
+
+  const pickRows = shots.map((s, i) => {
+    const takes = s.takes || [];
+    const t = takes.find((x) => x.id === picks[s.id]);
+    const no = t ? takes.findIndex((x) => x.id === t.id) + 1 : 0;
+    const adopted = t && t.id === s.active_take;
+    return `<div class="pick-row">
+      <span class="pick-no">S${String(i + 1).padStart(2, '0')}</span>
+      ${t ? `<img class="pick-poster" src="${takePoster(p.id, t)}" alt="" loading="lazy">`
+        : '<i class="pick-poster ph">缺</i>'}
+      <div class="pick-main"><b>${esc(s.title)}</b>
+        <span>${t ? `v${no} · ${fmt(t.dur)} · ${t.w}×${t.h}${adopted ? ' · 已采用' : ''}` : '还没生成，合成时会跳过'}</span></div>
+      ${takes.length > 1
+        ? `<select class="pick-sel" data-fp="${s.id}" title="这一版成片用哪条">${takes.map((x, k) =>
+            `<option value="${x.id}" ${x.id === picks[s.id] ? 'selected' : ''}>v${k + 1}${x.id === s.active_take ? '（采用）' : ''} · ${fmt(x.dur)}</option>`).join('')}</select>`
+        : (t ? `<span class="chip ok">v${no}</span>` : '')}
+    </div>`;
+  }).join('');
+
+  const verRows = fins.map((f) => {
+    const isCur = f.id === curId;
+    const isView = view && f.id === view.id;
+    const src = shots.map((s, i) => {
+      const tid = (f.picks || {})[s.id];
+      const k = (s.takes || []).findIndex((x) => x.id === tid);
+      return k >= 0 ? `S${String(i + 1).padStart(2, '0')}:v${k + 1}` : '';
+    }).filter(Boolean).slice(0, 8).join(' ');
+    return `<div class="ver ${isView ? 'on' : ''}">
+      <span class="ver-no">v${f.no || '—'}</span>
+      <div class="ver-main"><b>${esc((f.created || '').slice(5, 16))}</b>
+        <span>${fmt(f.dur)} · ${(f.shots || []).length} 段${src ? ' · ' + esc(src) : ''}</span></div>
+      ${isCur ? '<span class="chip ok">当前</span>' : ''}
+      <button class="btn sm ghost" data-act="finalview" data-fid="${f.id}">${isView ? '■ 播放中' : '▶ 预览'}</button>
+      ${isCur ? '' : `<button class="btn sm ghost" data-act="finaluse" data-fid="${f.id}">设为当前</button>`}
+      <a class="btn sm ghost" style="text-decoration:none" href="/media/${p.id}/${f.file}" download>下载</a>
+      ${fins.length > 1 ? `<button class="btn sm danger" data-act="finaldel" data-fid="${f.id}">删除</button>` : ''}
+    </div>`;
+  }).join('');
+
   return `
   <div class="stage-head">
-    <div><h1>成片</h1><p>按镜头顺序拼接各自「采用」的版本。改某一段只重跑那一段，其余直接复用缓存。</p></div>
-    <div class="row"><button class="btn primary" data-act="buildfinal" ${ready.length ? '' : 'disabled'}>合成成片</button></div>
+    <div><h1>成片</h1><p>每镜用哪一条自己挑；合出来的每一版都留在历史里，随时回看、换回、下载。</p></div>
+    <div class="row"><button class="btn primary" data-act="buildfinal" ${picked.length ? '' : 'disabled'}>合成成片</button></div>
   </div>
 
-  ${p.final ? `
-  <div class="final-box">
-    <video src="/media/${p.id}/${p.final.file}" controls playsinline preload="auto"></video>
-    <div class="final-meta">
-      <span class="chip ok">最后合成 ${esc((p.final.created || '').slice(11))}</span>
-      <span>时长 ${fmt(p.final.dur)}</span>
-      <span>${p.final.shots.length} 段</span>
-      <span class="dim">${p.final.reencoded ? '已统一规格重编码' : '无损直拼'}</span>
-      <a class="btn sm" style="margin-left:auto;text-decoration:none" href="/media/${p.id}/${p.final.file}" download>下载 mp4</a>
-    </div>
-    <p class="hint" style="margin-top:6px">上方绿线是<b>已经下载到本地</b>的范围：绿线以内可以随意拖动观看，绿线以外还在下载；不必等整段下完就能先看前面的部分。</p>
-  </div>` : '<div class="empty">还没合成。先把镜头生成齐，再点右上「合成成片」。</div>'}
+  <div class="card">
+    <h3>这一版用哪几条 <span class="tag">${picked.length}/${shots.length}</span>
+      <span class="hint" style="font-weight:400">共 ${fmt(total)}${dirty ? ' · 已改动' : ''}</span></h3>
+    ${shots.length ? `<div class="picks">${pickRows}</div>` : '<div class="empty">还没有镜头。</div>'}
+    ${dirty ? '<p class="hint" style="margin:8px 0 0">下拉只决定这一版成片用哪条，不会改分镜的「采用」。想让产线以后都用它，去修片页点「采用」。</p>' : ''}
+  </div>
 
-  <div class="card" style="margin-top:14px">
-    <h3>镜头清单 <span class="tag">${ready.length}/${shots.length} 就绪 · 共 ${fmt(total)}</span></h3>
-    ${shots.length ? `<div class="takes">${shots.map((s, i) => {
-      const t = s.takes.find((x) => x.id === s.active_take);
-      return `<div class="take" data-act="focus" data-sid="${s.id}">
-        ${t ? `<img src="${takePoster(p.id, t)}" alt="" loading="lazy">` : '<div style="width:58px;height:44px;border-radius:7px;background:#101215"></div>'}
-        <div class="info"><b>S${String(i + 1).padStart(2, '0')} ${esc(s.title)}</b>
-        <span>${t ? esc(t.note || '') + ' · ' + fmt(t.dur) : '未生成'}</span></div>
-        ${t ? '<span class="chip ok">已采用</span>' : '<span class="chip warn">缺片</span>'}
-      </div>`;
-    }).join('')}</div>` : '<div class="empty">空</div>'}
-  </div>`;
+  ${view ? `
+  <div class="final-box" style="margin-top:14px">
+    <video src="/media/${p.id}/${view.file}" controls playsinline preload="auto"></video>
+    <div class="final-meta">
+      <span class="chip ${view.id === curId ? 'ok' : ''}">${view.id === curId ? '当前成片' : '历史版本'} v${view.no || '—'} · ${esc((view.created || '').slice(5, 16))}</span>
+      <span>时长 ${fmt(view.dur)}</span>
+      <span>${(view.shots || []).length} 段</span>
+      <span class="dim">${view.reencoded ? '已统一规格重编码' : '无损直拼'}</span>
+      <a class="btn sm" style="margin-left:auto;text-decoration:none" href="/media/${p.id}/${view.file}" download>下载 mp4</a>
+    </div>
+    <p class="hint" style="margin-top:6px">绿线是<b>已经下载到本地</b>的范围：绿线以内随意拖，绿线以外还在下载，不用等整段下完。</p>
+  </div>` : '<div class="empty" style="margin-top:14px">还没合成。挑好上面的版本，点右上「合成成片」。</div>'}
+
+  ${fins.length ? `<div class="card" style="margin-top:14px">
+    <h3>历史版本 <span class="tag">${fins.length}</span>
+      <span class="hint" style="font-weight:400">保留最近 12 版，更旧的自动清理</span></h3>
+    <div class="vers">${verRows}</div>
+  </div>` : ''}`;
 }
 
 /* ───────────────────────────── 检查器 ───────────────────────────── */
@@ -1705,6 +1810,15 @@ function bindStage() {
       patchProject({ backgrounds: list });
     });
   });
+  // 成片页：逐镜换版本。只影响这一版成片，不动分镜的采用状态。
+  $$('#stage select[data-fp]').forEach((el) => {
+    el.addEventListener('change', () => {
+      if (!S.finalPick) S.finalPick = {};
+      S.finalPick[el.dataset.fp] = el.value;
+      S.finalView = null;
+      renderWork();
+    });
+  });
   $$('#stage [data-cf]').forEach((el) => {
     el.addEventListener('input', () => {
       const host = el.closest('[data-cid]');
@@ -1745,6 +1859,9 @@ function onAction(e, el) {
   if (act === 'batch') return batchAll();
   if (act === 'refresh') return refreshState().then(renderWork);
   if (act === 'canceljob') return cancelJob(el.dataset.jid);
+  if (act === 'retryjob') return retryJob(el.dataset.jid);
+  if (act === 'clearqueue') return clearQueue();
+  if (act === 'prunejobs') return pruneJobs();
   if (act === 'jobpage') {
     const g = el.dataset.g;
     const n = Number(el.dataset.n) || 1;
@@ -1838,6 +1955,9 @@ function onAction(e, el) {
   if (act === 'dup') return dupShot(sid);
   if (act === 'del') return delShot(sid);
   if (act === 'buildfinal') return buildFinal();
+  if (act === 'finalview') return finalVersion('view', el.dataset.fid);
+  if (act === 'finaluse') return finalVersion('use', el.dataset.fid);
+  if (act === 'finaldel') return finalVersion('del', el.dataset.fid);
   if (act === 'uploadframe') return pickFile((file) => uploadFrame(sid, file));
   if (act === 'clearframe') return patchShot(sid, { first_frame: null }, true);
   if (act === 'go') { S.selShot = sid; return switchStage(el.dataset.to); }
@@ -2423,16 +2543,70 @@ async function patchCharacterStill(cid, file) {
 }
 
 async function buildFinal() {
+  const picks = {};
+  (S.project.shots || []).forEach((s) => { if (S.finalPick && S.finalPick[s.id]) picks[s.id] = S.finalPick[s.id]; });
   try {
-    await api(`/api/project/${S.project.id}/final`, { method: 'POST', body: {} });
-    toast('开始合成');
+    const r = await api(`/api/project/${S.project.id}/final`, { method: 'POST', body: { picks } });
+    S.finalView = null;
+    toast(r.superseded ? `开始合成（顺手顶掉了 ${r.superseded} 个重复排队的旧任务）` : '开始合成');
     S.stage = 'line'; S.drawer = true; renderWork();
   } catch (e) { toast(e.message, true); }
 }
 
+async function finalVersion(act, fid) {
+  const base = `/api/project/${S.project.id}/final/${fid}`;
+  if (act === 'view') { S.finalView = fid; return renderWork(); }
+  if (act === 'use') {
+    try {
+      const r = await api(`${base}/activate`, { method: 'POST', body: {} });
+      S.project = r.project; S.finalView = null; renderWork(); toast('已切回这一版');
+    } catch (e) { toast(e.message, true); }
+    return;
+  }
+  if (act === 'del') {
+    const f = (S.project.finals || []).find((x) => x.id === fid);
+    if (!f || !confirm(`删掉 v${f.no || ''} 这条成片？文件会一起删，删了找不回来。`)) return;
+    try {
+      const r = await api(base, { method: 'DELETE', body: {} });
+      S.project = r.project; if (S.finalView === fid) S.finalView = null;
+      renderWork(); toast('已删除这一版');
+    } catch (e) { toast(e.message, true); }
+  }
+}
+
 async function cancelJob(jid) {
-  try { await api(`/api/job/${jid}/cancel`, { method: 'POST', body: {} }); toast('已请求中断'); }
-  catch (e) { toast(e.message, true); }
+  try {
+    const r = await api(`/api/job/${jid}/cancel`, { method: 'POST', body: {} });
+    toast(r.canceled === 'queued' ? '已移出队列' : '已请求中断');
+    refreshState().then(() => { if (S.drawer && S.stage === 'line') { paintStage(); bindStage(); } }).catch(() => {});
+  } catch (e) { toast(e.message, true); }
+}
+
+async function retryJob(jid) {
+  try {
+    const r = await api(`/api/job/${jid}/retry`, { method: 'POST', body: {} });
+    toast(r.superseded ? `已重排（顶掉 ${r.superseded} 个旧任务）` : '已重排');
+    refreshState().then(() => { if (S.drawer && S.stage === 'line') { paintStage(); bindStage(); } }).catch(() => {});
+  } catch (e) { toast(e.message, true); }
+}
+
+async function clearQueue() {
+  if (!confirm('把还没开始跑的任务全部移出队列？正在跑的那一条会照常跑完。')) return;
+  try {
+    const r = await api('/api/queue/clear', { method: 'POST', body: {} });
+    toast(r.canceled ? `已移出 ${r.canceled} 个排队任务` : '队列里本来就没有排队的任务');
+    await refreshState();
+    if (S.drawer && S.stage === 'line') { paintStage(); bindStage(); }
+  } catch (e) { toast(e.message, true); }
+}
+
+async function pruneJobs() {
+  try {
+    const r = await api('/api/queue/prune', { method: 'POST', body: {} });
+    toast(`已清理 ${r.pruned || 0} 条历史记录`);
+    await refreshState();
+    if (S.drawer && S.stage === 'line') { paintStage(); bindStage(); }
+  } catch (e) { toast(e.message, true); }
 }
 
 /* ───────────────────────────── 上传 ───────────────────────────── */
@@ -3513,6 +3687,8 @@ function bindCanvasUI() {
     }, { passive: false });
     canvas.addEventListener('pointerdown', (e) => {
       if (e.button !== 0) return;
+      // 窄屏是正常滚动列表：手势要留给浏览器滚页面，别抓成画布平移
+      if (phoneFlow()) return;
       if (e.target.closest('.drawer,.rail,.toolbar,#canvasCenter,.ctx-menu')) return;
       const node = e.target.closest('.node');
       if (node && prefs.tool !== 'pan') { startNodeDrag(e, node); return; }
@@ -3529,6 +3705,22 @@ function bindCanvasUI() {
     }
     closeCtx();
   });
+
+  // 转屏 / 分屏会跨过 700px 这条线：画布和卡片流是两套交互，切换时要重排一次，
+  // 否则从横屏转回竖屏会留着上一套的 transform，卡片挤在屏幕外。
+  let lastPhone = phoneFlow();
+  const onFlowChange = () => {
+    const now = phoneFlow();
+    if (now === lastPhone) return;
+    lastPhone = now;
+    S.canvas.panX = 0;
+    S.canvas.panY = 0;
+    if (now) S.canvas.zoom = 1;
+    if (S.project) renderWork();
+  };
+  if (PHONE_MQ.addEventListener) PHONE_MQ.addEventListener('change', onFlowChange);
+  window.addEventListener('orientationchange', () => setTimeout(onFlowChange, 150));
+  window.addEventListener('resize', onFlowChange);
 }
 
 

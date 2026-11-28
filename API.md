@@ -32,11 +32,26 @@ curl -s -H "X-API-Key: $KEY" $BASE/api/ext/ping
 | POST | `/api/ext/character` | `{pid,name,anchor,images[],state_name}` |
 | POST | `/api/ext/shot` | `{pid, shots:[…]}` 或单镜 |
 | POST | `/api/ext/generate` | `{pid, shots:"all"|[sid], quality, lora, …}` |
-| POST | `/api/ext/final` | `{pid}` 同步拼接 final.mp4 |
+| POST | `/api/ext/final` | `{pid}` 同步拼接（默认用各镜「采用」版） |
 | POST | `/api/ext/build` | **一条 recipe 全流程**（建→素材→角色→分镜→排队→等→拼） |
 | POST | `/api/ext/delete` | `{pid}` |
 
 产物读取：`/media/{pid}/{rel}`（工程）、`/asset/{rel}`（公共库）、`/uasset/{rel}`（私有库），都认 `X-API-Key`，支持 Range。
+
+## 成片与队列（网页同一个服务，Cookie / X-API-Key 都认）
+
+| 方法 | 路径 | 作用 |
+|---|---|---|
+| POST | `/api/project/{pid}/final` | 合成新一版。`{picks:{sid:takeId}}` 逐镜指定，不传就用各镜「采用」版 |
+| GET | `/api/project/{pid}` | `final` 是当前版（含 `file/dur/picks`），`finals` 是历史，最近 12 版 |
+| POST | `/api/project/{pid}/final/{fid}/activate` | 把某条历史设为当前 |
+| DELETE | `/api/project/{pid}/final/{fid}` | 删掉一条历史（文件一起删） |
+| POST | `/api/job/{jid}/cancel` | 排队中 → 移出队列并退还次数；运行中 → 中断 |
+| POST | `/api/job/{jid}/retry` | 按原参数重新排一单 |
+| POST | `/api/queue/clear` | 清空排队（不硬切正在跑的那条），退还次数 |
+| POST | `/api/queue/prune` | 清掉已完成 / 失败 / 取消的记录 |
+
+同一镜重复提交（同项目 + 同镜头 + 同类型）时，新任务会顶掉还没开跑的旧任务，返回里的 `superseded` 是顶掉的条数；被顶掉的次数自动退回，不会白扣配额。
 
 ## build recipe
 

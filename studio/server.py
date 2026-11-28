@@ -219,6 +219,18 @@ def consume_quota(name: str, n: int = 1) -> None:
     save_users(d)
 
 
+def refund_quota(name: str, n: int = 1) -> None:
+    """把还没开始跑就被顶替/取消的排队任务的次数退回去，别让重复点生成白扣额度。"""
+    if not name or n <= 0:
+        return
+    d = load_users()
+    u = (d.get("users") or {}).get(name)
+    if not u or (u.get("role") or "user") == "admin":
+        return
+    u["used"] = max(0, int(u.get("used", 0) or 0) - n)
+    save_users(d)
+
+
 def new_session(name: str) -> str:
     tok = secrets.token_urlsafe(24)
     SESSIONS[tok] = {"exp": time.time() + 7 * 86400, "user": name}
@@ -1665,6 +1677,17 @@ JLOCK = threading.RLock()
 
 
 GEN_KINDS = {"take", "keyframe", "still", "repair_window", "repair_tail", "repair_fresh"}
+# 重复提交同一镜头时，新任务顶掉还没开跑的旧任务：
+# 连点「生成」不该排出好几条一样的活，也不该让新片排在旧活后面干等。
+DEDUP_KINDS = GEN_KINDS | {"final"}
+
+
+def job_slot(kind: str, pid: str, params: dict) -> tuple:
+    """同一个槽位 = 同一件事。只有槽位相同的排队任务才会被顶替。"""
+    if kind == "final":
+        return (kind, pid, "", "")
+    who = (params.get("shot") or params.get("character") or params.get("char") or "")
+    return (kind, pid, str(who), str(params.get("take") or ""))
 
 
 def job_new(kind: str, title: str, pid: str, params: dict, est: float = 300,
@@ -1676,12 +1699,32 @@ def job_new(kind: str, title: str, pid: str, params: dict, est: float = 300,
          "owner": user, "status": "queued", "progress": 0, "phase": "排队中",
          "error": "", "result": None,
          "created": now_s(), "started": None, "ended": None, "elapsed": 0,
-         "est": est, "prompt_id": None}
+         "est": est, "prompt_id": None, "superseded": 0}
+    superseded: list[dict] = []
     with JLOCK:
+        if kind in DEDUP_KINDS:
+            slot = job_slot(kind, pid, params)
+            for oid in JORDER:
+                o = JOBS.get(oid)
+                if not o or o.get("status") != "queued":
+                    continue
+                if job_slot(o.get("kind") or "", o.get("project") or "",
+                            o.get("params") or {}) != slot:
+                    continue
+                o["cancel"] = True
+                o["status"] = "canceled"
+                o["phase"] = "已被同一镜的新任务顶替"
+                o["ended"] = now_s()
+                o["superseded_by"] = j["id"]
+                superseded.append(o)
+        j["superseded"] = len(superseded)
         JOBS[j["id"]] = j
         JORDER.append(j["id"])
         del JORDER[:-200]
         _QSTAT["v"] = None
+    # 被顶掉的任务一次都没跑，扣掉的次数退回去
+    for o in superseded:
+        refund_quota(o.get("owner") or "", 1)
     JQ.put(j["id"])
     return j
 
@@ -1754,7 +1797,7 @@ def me_queue_view(user: str) -> dict:
 def job_view(j: dict, qmap: dict | None = None) -> dict:
     v = {k: j.get(k) for k in ("id", "kind", "title", "project", "status", "progress",
                                "phase", "error", "result", "created", "started", "ended",
-                               "elapsed", "est", "prompt_id", "owner")}
+                               "elapsed", "est", "prompt_id", "owner", "superseded")}
     if j.get("status") in ("queued", "running"):
         if qmap is None:
             qmap = {x["id"]: x for x in queue_stats()["items"]}
@@ -2342,30 +2385,83 @@ def run_keyframe_job(job: dict) -> None:
     job_patch(job["id"], result={"first_frame": rel, "shot": sid}, progress=100, phase="完成")
 
 
+FINALS_KEEP = 12       # 成片历史保留条数；超出的连文件一起清掉
+
+
+def finals_list(p: dict) -> list[dict]:
+    """成片历史（含当前这一版）。老项目只有 p["final"]，这里补成统一结构。
+
+    历史条目和当前条目用同一套字段，前端只认 p["finals"] 就够了；
+    p["final"] 继续作为「当前版」指针，别的地方（外置 API / 画布缩略图）不用改。
+    """
+    fins = p.get("finals")
+    if not isinstance(fins, list):
+        fins = []
+    cur = p.get("final")
+    if cur and cur.get("file") and not any(x.get("file") == cur.get("file") for x in fins):
+        legacy = dict(cur)
+        legacy.setdefault("id", "f_legacy")
+        legacy.setdefault("no", 1)
+        fins = [legacy] + fins
+        # 当前指针要指向同一条，否则前端拿 p.final.id 去历史里找会对不上
+        p["final"] = legacy
+    p["finals"] = fins
+    return fins
+
+
+def final_picks(p: dict, override: dict | None = None) -> tuple[list, list]:
+    """这一版成片每镜用哪条 take：调用方指定 > 「采用」的那条 > 最新一条。"""
+    picks: list = []
+    missing: list = []
+    ov = override if isinstance(override, dict) else {}
+    for s in p.get("shots") or []:
+        want = str(ov.get(s["id"]) or "").strip()
+        t = next((x for x in (s.get("takes") or []) if x["id"] == want), None) if want else None
+        if not t:
+            t = next((x for x in (s.get("takes") or []) if x["id"] == s.get("active_take")), None)
+        if not t and s.get("takes"):
+            t = s["takes"][-1]
+        if t:
+            picks.append((s, t))
+        else:
+            missing.append(s.get("title") or s["id"])
+    return picks, missing
+
+
 def run_final_job(job: dict) -> None:
     pid = job["project"]
     p = pload(pid)
-    picks = []
-    missing = []
-    for s in p["shots"]:
-        t = next((x for x in s["takes"] if x["id"] == s.get("active_take")), None)
-        if t:
-            picks.append((s, t))
-        elif s.get("takes"):
-            picks.append((s, s["takes"][-1]))
-        else:
-            missing.append(s["title"])
+    picks, missing = final_picks(p, (job.get("params") or {}).get("picks") or {})
     if not picks:
         raise RuntimeError("还没有任何成片，先跑几个镜头")
     job_patch(job["id"], phase=f"拼接 {len(picks)} 段", progress=10, est=60)
-    out = pdir(pid) / "final.mp4"
+    fins = finals_list(p)
+    no = len(fins) + 1
+    fdir = pdir(pid) / "final"
+    fdir.mkdir(exist_ok=True)
+    # 文件名带版本号和时间戳：URL 每次都不同，浏览器不会拿旧成片糊弄人
+    fname = f"final/final_v{no:02d}_{time.strftime('%Y%m%d_%H%M%S')}.mp4"
+    out = pdir(pid) / fname
     res = ff_concat([pdir(pid) / t["file"] for _, t in picks], out)
     p = pload(pid)
-    p["final"] = {"file": "final.mp4", "dur": res["dur"], "created": now_s(),
-                  "shots": [s["id"] for s, _ in picks], "missing": missing,
-                  "reencoded": res["reencoded"]}
+    rec = {"id": uid("f", 6), "file": fname, "no": no,
+           "dur": res["dur"], "created": now_s(),
+           "shots": [s["id"] for s, _ in picks],
+           "picks": {s["id"]: t["id"] for s, t in picks},
+           "titles": [s.get("title") or "" for s, _ in picks],
+           "missing": missing, "reencoded": res["reencoded"]}
+    fins = finals_list(p)
+    fins.insert(0, rec)
+    dropped = fins[FINALS_KEEP:]
+    p["finals"] = fins[:FINALS_KEEP]
+    p["final"] = rec
     psave(p)
-    job_patch(job["id"], result={"final": p["final"]}, progress=100, phase="完成")
+    for d in dropped:
+        rel = d.get("file") or ""
+        if rel.startswith("final/"):
+            (pdir(pid) / rel).unlink(missing_ok=True)
+    job_patch(job["id"], result={"final": p["final"], "finals": len(p["finals"])},
+              progress=100, phase="完成")
 
 
 def worker_loop() -> None:
@@ -3507,6 +3603,7 @@ class Handler(BaseHTTPRequestHandler):
             p = pload(parts[1])
             if not can_access_project(p, me):
                 return self.err("无权访问这个画布", 403)
+            finals_list(p)
             decorate_posters(p)
             prefill_posters_async(p["id"])
             return self.json_out({"ok": True, "project": p})
@@ -4190,15 +4287,74 @@ class Handler(BaseHTTPRequestHandler):
             if (me.get("role") or "user") != "admin" and (j.get("owner") or "") != me["user"]:
                 return self.err("不能中断别人的任务", 403)
             j["cancel"] = True
+            if j.get("status") == "queued":
+                # 还没开跑：直接从队列里摘掉，别让 worker 拿到再空转一圈
+                with JLOCK:
+                    j["status"] = "canceled"
+                    j["phase"] = "已取消排队"
+                    j["ended"] = now_s()
+                    _QSTAT["v"] = None
+                refund_quota(j.get("owner") or "", 1)
+                return self.json_out({"ok": True, "canceled": "queued"})
             try:
                 comfy.post(CFG, "/interrupt", {})
             except Exception:
                 pass
-            return self.json_out({"ok": True})
+            return self.json_out({"ok": True, "canceled": "running"})
+        if head == "job" and len(parts) >= 4 and parts[3] == "retry":
+            j = JOBS.get(parts[2])
+            if not j:
+                return self.err("任务不存在", 404)
+            if (me.get("role") or "user") != "admin" and (j.get("owner") or "") != me["user"]:
+                return self.err("不能重试别人的任务", 403)
+            # 原样重排：同样的类型、参数、标题，失败原因清掉重新开一单
+            nj = job_new(j.get("kind") or "take", j.get("title") or "重试任务",
+                         j.get("project") or "", dict(j.get("params") or {}),
+                         est=float(j.get("est") or 300), user=me["user"])
+            return self.json_out({"ok": True, "job": job_view(nj),
+                                  "superseded": nj.get("superseded") or 0})
+        if head == "queue":
+            what = parts[2] if len(parts) > 2 else ""
+            role = me.get("role") or "user"
+            if what == "clear" and method == "POST":
+                # 清空排队：只摘还没开跑的，正在跑的那条等它跑完
+                # （硬切会留下半张图或者把显存弄脏，反而更慢）
+                n = 0
+                back: dict[str, int] = {}
+                with JLOCK:
+                    for jid in JORDER:
+                        j = JOBS.get(jid)
+                        if not j or j.get("status") != "queued":
+                            continue
+                        if role != "admin" and (j.get("owner") or "") != me["user"]:
+                            continue
+                        j["cancel"] = True
+                        j["status"] = "canceled"
+                        j["phase"] = "已取消排队"
+                        j["ended"] = now_s()
+                        if j.get("owner"):
+                            back[j["owner"]] = back.get(j["owner"], 0) + 1
+                        n += 1
+                    _QSTAT["v"] = None
+                for owner, cnt in back.items():
+                    refund_quota(owner, cnt)
+                return self.json_out({"ok": True, "canceled": n})
+            if what == "prune" and method == "POST":
+                # 清理历史任务记录：完成 / 失败 / 取消的都从列表面板里消失
+                with JLOCK:
+                    dead = [jid for jid in JORDER
+                            if (JOBS.get(jid) or {}).get("status") in ("done", "error", "canceled")]
+                    for jid in dead:
+                        JOBS.pop(jid, None)
+                    JORDER[:] = [x for x in JORDER if x in JOBS]
+                    _QSTAT["v"] = None
+                return self.json_out({"ok": True, "pruned": len(dead)})
+            return self.err("unknown queue action", 404)
         return self.err("unknown api", 404)
 
     def project_mutate(self, method: str, pid: str, rest: list[str], sub: str, body: dict):
         p = pload(pid)
+        finals_list(p)
         me = self.cur_user()
         if not can_access_project(p, me):
             return self.err("无权访问这个画布", 403)
@@ -4457,9 +4613,35 @@ class Handler(BaseHTTPRequestHandler):
             created = [job_view(j, qmap) for j in created]
             return self.json_out({"ok": True, "jobs": created})
 
-        if sub == "final" and method == "POST":
-            j = job_new("final", f"{p['name']} · 合成成片", pid, {}, est=90, user=uname)
-            return self.json_out({"ok": True, "job": job_view(j)})
+        if sub == "final":
+            fins = finals_list(p)
+            if method == "POST" and not rest:
+                if not any(s.get("takes") for s in (p.get("shots") or [])):
+                    return self.err("还没有任何成片，先跑几个镜头")
+                # 前端可以把「每镜用哪一版」一起发上来：在修片里挑好的那条
+                # 不必先点「采用」再合成，成片页也能逐镜更换。
+                raw = body.get("picks")
+                picks = raw if isinstance(raw, dict) else {}
+                j = job_new("final", f"{p['name']} · 合成成片", pid,
+                            {"picks": picks}, est=90, user=uname)
+                return self.json_out({"ok": True, "job": job_view(j),
+                                      "superseded": j.get("superseded") or 0})
+            fid = rest[0] if rest else ""
+            rec = next((x for x in fins if x.get("id") == fid), None)
+            if not rec:
+                return self.err("没有这个成片版本", 404)
+            if method == "DELETE":
+                p["finals"] = [x for x in fins if x.get("id") != fid]
+                if (p.get("final") or {}).get("id") == fid:
+                    p["final"] = p["finals"][0] if p["finals"] else None
+                rel = rec.get("file") or ""
+                if rel.startswith("final/"):
+                    (pdir(pid) / rel).unlink(missing_ok=True)
+                return self.json_out({"ok": True, "project": psave(p)})
+            if method == "POST" and rest[1:2] == ["activate"]:
+                p["final"] = rec
+                return self.json_out({"ok": True, "project": psave(p)})
+            return self.err("unknown final action", 404)
 
         if sub == "export" and method == "POST":
             p = pload(pid)

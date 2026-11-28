@@ -185,7 +185,7 @@ button{background:none;border:0;cursor:pointer}
 
 /* 画布本体：点阵背景 + 世界层 */
 .canvas{
-  position:relative;flex:1;min-height:0;overflow:hidden;cursor:grab;
+  position:relative;flex:1;min-height:0;overflow:hidden;cursor:grab;touch-action:none;
   background-color:#08090b;
   background-image:radial-gradient(rgba(255,255,255,.085) 1px, transparent 1px);
   background-size:22px 22px;
@@ -1233,3 +1233,84 @@ body.light .cast-state-add{border-color:rgba(0,0,0,.16);background:rgba(0,0,0,.0
 /* 画布上的小缩略视频：只留细进度条，不显示文字 */
 .vid-load.mini .vid-load-txt{display:none}
 .vid-load.mini .vid-load-bar{height:2px}
+
+/* ═══ 20261128i：成片挑片清单 + 历史版本 ═══ */
+.picks{display:flex;flex-direction:column;gap:8px;margin-top:4px}
+.pick-row{display:flex;align-items:center;gap:9px;padding:7px 9px;border-radius:11px;
+  border:1px solid var(--line);background:var(--bg2);min-width:0}
+.pick-no{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:10.5px;color:var(--accent);flex:none}
+.pick-poster{width:52px;height:36px;border-radius:7px;object-fit:cover;background:#0b0d10;flex:none;display:block}
+.pick-poster.ph{display:grid;place-items:center;color:var(--dim);font-size:10px;font-style:normal;border:1px dashed var(--line2)}
+.pick-main{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px}
+.pick-main b{font-size:12.5px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.pick-main span{font-size:10.5px;color:var(--dim);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.pick-sel{flex:none;max-width:min(46%,190px);font-size:11.5px;padding:5px 6px;border-radius:8px;
+  background:var(--panel3);border:1px solid var(--line2);color:var(--txt)}
+.vers{display:flex;flex-direction:column;gap:7px;margin-top:4px}
+.ver{display:flex;align-items:center;gap:8px;padding:8px 10px;border-radius:11px;
+  border:1px solid var(--line);background:var(--bg2);min-width:0;flex-wrap:wrap}
+.ver.on{border-color:var(--accent-dim);background:rgba(242,185,104,.06)}
+.ver-no{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:11px;color:var(--accent);flex:none;min-width:26px}
+.ver-main{flex:1;min-width:120px;display:flex;flex-direction:column;gap:2px}
+.ver-main b{font-size:12.5px;font-weight:600}
+.ver-main span{font-size:10.5px;color:var(--dim);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+
+/* ═══ 20261128i：手机端工作流改成竖向卡片流 ═══
+   桌面/平板继续用自由画布（拖节点、滚轮缩放）；
+   手机竖屏只有 ~390px，六张 300px 的卡缩到 38% 后字全糊，手指一划还会把画布拖走、
+   panning 状态卡住。这里换成原生滚动列表，一屏一张卡，字号回到可读大小。 */
+@media (max-width:700px){
+  /* 底部工具条固定占一行，画布让出这块高度 —— 悬浮压卡片的观感太差 */
+  .canvas{
+    overflow-y:auto;overflow-x:hidden;cursor:default;touch-action:pan-y;
+    -webkit-overflow-scrolling:touch;overscroll-behavior-y:contain;
+    margin-bottom:calc(58px + env(safe-area-inset-bottom));
+    padding:8px 10px 16px;
+    background-size:26px 26px;
+  }
+  .canvas.panning{cursor:default}
+  #world{position:static;inset:auto;width:auto;height:auto;transform:none!important;will-change:auto}
+  #wires{display:none!important}
+  #nodes{position:static;display:flex;flex-direction:column;gap:9px}
+  .node{
+    position:static!important;left:auto!important;top:auto!important;
+    width:auto!important;max-width:none;border-radius:14px;cursor:pointer;
+    box-shadow:0 8px 22px rgba(0,0,0,.34);
+  }
+  .node.dragging{box-shadow:0 8px 22px rgba(0,0,0,.34)}
+  .node-head{padding:11px 12px}
+  .node-head span{font-size:14px}
+  .node-body{min-height:0;padding:10px 12px;gap:7px}
+  .node-lines{font-size:12.5px}
+  .node-empty{font-size:12px}
+  .node-sub{font-size:11.5px}
+  .node-thumbs img,.node-thumbs .ph{border-radius:8px}
+  .node-body video{max-height:150px}
+  .node-foot{padding:8px 12px}
+  .canvas-center,.toolbar,.zoombar,.ctx-menu{display:none!important}
+  /* 左侧竖排工具条改成底部横排，拇指够得着；fixed 在视口底部，画布已让出这一行 */
+  .rail{
+    position:fixed;left:8px;right:8px;top:auto;bottom:calc(8px + env(safe-area-inset-bottom));
+    transform:none;flex-direction:row;align-items:center;gap:8px;justify-content:center;
+    padding:7px 10px;border-radius:999px;background:rgba(20,22,26,.96);
+    border:1px solid rgba(255,255,255,.09);box-shadow:0 12px 30px rgba(0,0,0,.5);
+    backdrop-filter:blur(10px);z-index:14;
+  }
+  .rail-add{width:36px;height:36px;font-size:20px}
+  .rail-btn{width:34px;height:34px}
+  /* 抽屉铺满整块画布区：80vw 在手机上会把右侧内容挤出屏幕
+     （顶栏留着，返回 / 项目名还能点） */
+  .drawer{
+    top:52px;left:0;right:0;bottom:0;width:auto;border-left:0;
+    animation:none;z-index:26;
+  }
+  .drawer-body{grid-template-columns:minmax(0,1fr)}
+  .drawer-body .inspector{display:none}
+  .drawer-body .stage{padding:12px 12px calc(64px + env(safe-area-inset-bottom))}
+  .picks .pick-sel{max-width:120px}
+  .ver{gap:6px}
+  .ver-main{flex:1 1 100%;order:-1}
+  /* 卡片上的视频只有一百多像素高，加载文字会盖住画面，手机上只留一条进度 */
+  .node .vid-load-txt{display:none}
+  .node .vid-load-bar{height:2px}
+}
