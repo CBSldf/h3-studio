@@ -3512,7 +3512,10 @@ async function dropAssetOnStage(payload, stage, scope) {
       S.project = r.project || S.project;
       renderWork();
       const n = (r.character?.states || []).length;
-      const base = n > 1 ? `已添加状态「${r.state?.name || '新状态'}」（共 ${n} 种）` : '已加入角色';
+      const cn = r.character?.name || '角色';
+      const base = r.created
+        ? `已新建角色「${cn}」`
+        : (n > 1 ? `已给「${cn}」加了状态「${r.state?.name || '新状态'}」（共 ${n} 种）` : `已加入角色「${cn}」`);
       // 拖进来的是带场景的成品图时，抠图会抠不干净、关键帧里角色变成一块方图
       return toast(r.warning ? `${base}。${r.warning}` : base, !!r.warning);
     }

@@ -844,6 +844,8 @@ def compose_prompt(shot: dict, override: str | None = None, p: dict | None = Non
 
 # 剧本里的引用块：@角色：光崽|姿态：躺卧|  @背景：草地|
 RE_CHAR_REF = re.compile(r"@角色[:：]\s*([^|@\n]+)(?:\|\s*姿态[:：]\s*([^|@\n]+))?\|?")
+# 空镜标记：写了这些词的镜头不该被塞进任何一个角色
+RE_EMPTY_SCENE = re.compile(r"没有任何人物|没有人影|没有人|无人物|空镜|不见人影")
 RE_BG_REF = re.compile(r"@背景[:：]\s*([^|@\n]+)\|?")
 
 
@@ -1126,6 +1128,35 @@ def _char_name_from(text: str) -> str:
     return s or ""
 
 
+def _match_character(chars: list[dict], name: str) -> dict | None:
+    """按名字在现有角色里找主人。
+
+    目的是让「大肥鱼_坐下」落到「大肥鱼」身上，而「克劳德_正面」不会被并进大肥鱼。
+    三级放宽：全等 → 互相包含 → 公共字够长（过半）才认，宁可不认也不乱并。
+    """
+    n = (name or "").strip().lower()
+    if not n:
+        return None
+    for c in chars:
+        if (c.get("name") or "").strip().lower() == n:
+            return c
+    for c in chars:
+        cn = (c.get("name") or "").strip().lower()
+        if cn and (cn in n or n in cn):
+            return c
+    best, score = None, 0
+    for c in chars:
+        cn = (c.get("name") or "").strip().lower()
+        if not cn:
+            continue
+        k = _lcs_len(cn, n)
+        if k > score:
+            best, score = c, k
+    if best is not None and score >= max(2, int(len(n) * 0.6)):
+        return best
+    return None
+
+
 def _looks_like_scene_photo(path: Path) -> bool:
     """判断一张图更像「带场景的成品图」还是「定妆图」。
 
@@ -1226,21 +1257,109 @@ def compose_scene_frame(char_src: Path, bg_src: Path, out: Path,
     return out
 
 
+def multi_pose(i: int, n: int) -> dict:
+    """多角色同框时的站位：横向排开、脚底略出画面下沿。
+
+    Q 版角色宽高比约 0.65，竖屏里每人占的画面宽度 = h × 1.14，
+    三个人按机身高度 0.58 排，左右两位会被画框切掉半张脸。这里按
+    「合影」的思路压到 0.50–0.54，两侧略小、脚底出画，只裁到裙角不裁脸。
+    多人没有道具可依，宁可挤一点也别让模型自己乱排前后关系。
+    """
+    if n <= 1:
+        return {"x": 0.50, "y": 0.96, "h": 0.86}
+    if n == 2:
+        return {"x": [0.36, 0.64][i], "y": 1.015, "h": 0.56}
+    if n == 3:
+        # 中间那位后退半层（z=0 先画、会被两侧挡住身体），两侧在前；
+        # 只压住身体不压脸——三张脸的中心间距 0.26 > 脸宽 0.22，谁的脸都不挡
+        return {"x": [0.24, 0.50, 0.76][i], "y": [1.00, 0.985, 1.00][i],
+                "h": [0.44, 0.46, 0.44][i], "z": 0 if i == 1 else 1}
+    return {"x": round(0.20 + 0.60 * i / (n - 1), 3), "y": 1.02, "h": 0.42}
+
+
+def compose_multi_cast(specs: list[dict], bg_src: Path, out: Path, w: int, h: int) -> Path:
+    """多角色同框底图：每个角色单独抠白底，按各自 place 摆到同一张背景上。
+
+    单角色走 compose_scene_frame；三个角色同框时逐个叠上去，左右顺序由调用方
+    按人数算好。让模型自己在自由画布上排三个人，十次有八次会把中间那位压扁、
+    把左右两位裁掉半个身子。
+    """
+    bg = Image.open(bg_src).convert("RGB")
+    bw, bh = bg.size
+    sc = max(w / bw, h / bh)
+    bg = bg.resize((max(1, int(bw * sc)), max(1, int(bh * sc))), Image.LANCZOS)
+    bx = (bg.width - w) // 2
+    by = (bg.height - h) // 2
+    canvas = bg.crop((bx, by, bx + w, by + h)).convert("RGBA")
+
+    # 按 z 从后往前贴：中间那位先画，两侧后画压在前面，脸才不会被头发吃掉
+    for i, sp in enumerate(sorted(specs, key=lambda x: x.get("z", 0))):
+        src = Path(sp["src"])
+        pl = sp.get("place") or {}
+        try:
+            px = float(pl.get("x", 0.5)); py = float(pl.get("y", 0.97)); ph = float(pl.get("h", 0.6))
+        except (TypeError, ValueError):
+            px, py, ph = 0.5, 0.97, 0.6
+        front = out.parent / f"_front_{out.stem}_{i}.png"
+        try:
+            use, _ = extract_single_character(src, front)
+            im = _cutout_white_bg(Image.open(use).convert("RGBA"))
+        except Exception:
+            continue
+        cw, chh = im.size
+        th = max(1, int(h * max(0.05, min(1.2, ph))))
+        tw = max(1, int(cw * th / chh))
+        im = im.resize((tw, th), Image.LANCZOS)
+        cx = int(w * px - tw / 2)
+        cy = int(h * py - th)
+        sh = Image.new("RGBA", (tw, th), (0, 0, 0, 0))
+        ImageDraw.Draw(sh).ellipse((tw * 0.15, th * 0.93, tw * 0.85, th * 0.99), fill=(0, 0, 0, 80))
+        sh = sh.filter(ImageFilter.GaussianBlur(max(5, int(th * 0.02))))
+        canvas.paste(sh, (cx, cy + int(th * 0.02)), sh)
+        canvas.paste(im, (cx, cy), im)
+        if front.exists() and front != src:
+            try:
+                front.unlink()
+            except OSError:
+                pass
+
+    out.parent.mkdir(parents=True, exist_ok=True)
+    canvas.convert("RGB").save(out)
+    return out
+
+
 def build_keyframe_prompt(p: dict, shot: dict, ch: dict, anchor: str,
-                          w: int, h: int, has_bg: bool) -> str:
-    """把角色身份锚 + 背景 + 剧情绑成一条关键帧提示词。"""
-    name = (ch.get("name") or "角色").strip()
+                          w: int, h: int, has_bg: bool,
+                          cast: list[dict] | None = None) -> str:
+    """把角色身份锚 + 背景 + 剧情绑成一条关键帧提示词。
+
+    cast 传入两个以上角色时走「多角色同框」文案：逐个列身份锚，明确左右顺序，
+    并强调每个角色只有一副身体——否则模型会把两位小姐的裙子缝在一个人身上。
+    """
     base = compose_prompt(shot, None, p)
-    # 去掉引用块展开后的冗余括号说明，保留纯画面
-    head = (
-        f"单张静态关键帧，画中只有一位角色：{name}。\n"
-        f"【身份硬约束】严格按以下外貌绘制，逐项不得更改：{anchor}\n"
-        f"正脸朝向镜头，头部完整无遮挡；"
-        f"同一张脸、同一发型发色、同一套服装配色、同一体型，不要换人、不要换装。\n"
-        f"【肢体硬约束】只有一双手、一双腿，每个肢体只出现一次；关节朝向自然，"
-        f"不要多手多脚、不要重复肢体、不要出现第二个身影；坐姿时臀部实实在在压在"
-        f"座面或地面上，与座面接触，不得悬空。\n"
-    )
+    team = [c for c in (cast or []) if (c.get("name") or "").strip()]
+    if len(team) >= 2:
+        order = "、".join((c.get("name") or "").strip() for c in team)
+        head = (f"单张静态关键帧，画中一共 {len(team)} 位角色，从左到右依次是：{order}。\n")
+        for c in team:
+            nm = (c.get("name") or "").strip()
+            an = (c.get("anchor") or "").strip()
+            head += f"【{nm} 身份硬约束】{an}\n"
+        head += (
+            "每位角色各自只有一双手、一双腿、一副身体，站位互不重叠成一个人；"
+            "同一张脸、同一发型发色、同一套服装配色，不得互换服装、不得融合成一个角色。\n"
+        )
+    else:
+        name = (ch.get("name") or "角色").strip()
+        head = (
+            f"单张静态关键帧，画中只有一位角色：{name}。\n"
+            f"【身份硬约束】严格按以下外貌绘制，逐项不得更改：{anchor}\n"
+            f"正脸朝向镜头，头部完整无遮挡；"
+            f"同一张脸、同一发型发色、同一套服装配色、同一体型，不要换人、不要换装。\n"
+            f"【肢体硬约束】只有一双手、一双腿，每个肢体只出现一次；关节朝向自然，"
+            f"不要多手多脚、不要重复肢体、不要出现第二个身影；坐姿时臀部实实在在压在"
+            f"座面或地面上，与座面接触，不得悬空。\n"
+        )
     if has_bg:
         head += (
             "【背景融合】把该角色放进本镜指定的环境：环境、光线方向、色调、地标严格按画面描述，"
@@ -1931,7 +2050,14 @@ def run_shot_job(job: dict, kind: str) -> None:
                 f"主角「{ac.get('name')}」的外貌锚点不足 30 字，视频会身份放飞。"
                 "先到「角色」页把 anchor 写满 80 字以上再生成。"
             )
-        ca = character_anchor_text(p)
+        # 镜头自己点了 @角色：时，身份信息已经由 resolve_tokens 内联在画面描述里，
+        # 这里不再追加「主要角色」锚点。旧逻辑无条件注入列表第一位（永远是主角），
+        # 于是拍克劳德的单人镜会被写成大肥鱼：开头几帧还是克劳德，后半段整个人被换掉。
+        cast = shot_refs(shot)["characters"]
+        # 空镜（分镜里写了「没有任何人物」）不要注入主角锚点：
+        # 一注入，模型就老老实实画一个人进来，桌面空镜变成角色特写。
+        empty_scene = bool(RE_EMPTY_SCENE.search(shot.get("scene") or ""))
+        ca = "" if (cast or empty_scene) else character_anchor_text(p)
         if ca and prm.get("inject_character", True):
             prompt = f"{ca}\n\n{prompt}"
 
@@ -2288,6 +2414,16 @@ def run_keyframe_job(job: dict) -> None:
     if not img_rel:
         raise RuntimeError(f"角色「{ch.get('name')}」还没有参考图，先上传定妆图或生成一张")
 
+    # 本镜点名了哪些角色：一人走单人合成，两人以上走多角色合成。
+    # 旧逻辑只认一个主角，三娘同框的镜头永远只能合成出一个人，另外两位靠模型现编。
+    team: list[dict] = []
+    for nm in shot_refs(shot)["characters"]:
+        c = _match_character(p.get("characters") or [], nm)
+        if c and all(c["id"] != x["id"] for x in team):
+            team.append(c)
+    if not team:
+        team = [ch]
+
     # 背景图：与角色一起参与关键帧合成，消除"角色/背景脱节"
     bg_rel, bg_obj = find_background_image(p, shot)
     if prm.get("use_background", True) and bg_rel:
@@ -2321,10 +2457,32 @@ def run_keyframe_job(job: dict) -> None:
             if hit_state:
                 pose_name = hit_state.get("name") or ""
             comp = pdir(pid) / "frames" / f"kfbase_{sid}_{uid('f', 4)}.png"
-            compose_scene_frame(ref_src, pdir(pid) / bg_rel, comp, w, h,
-                                place=pose_place(pose_name, shot))
-            input_src = comp
-            bg_comp = True
+            if len(team) >= 2:
+                specs = []
+                n = len(team)
+                for i, c in enumerate(team):
+                    src_i = character_image_for_shot(p, shot, c)
+                    if not src_i or not Path(src_i).is_file():
+                        st_i = next((s for s in (c.get("states") or []) if s["id"] == c.get("state")), None)
+                        rel_i = (st_i and st_i.get("file")) or c.get("still")
+                        src_i = (pdir(pid) / rel_i) if rel_i else None
+                    if src_i and Path(src_i).is_file():
+                        specs.append({"src": Path(src_i), "place": multi_pose(i, n)})
+                if len(specs) >= 2:
+                    job_patch(job["id"], phase=f"合成 {len(specs)} 位角色与背景", progress=5)
+                    compose_multi_cast(specs, pdir(pid) / bg_rel, comp, w, h)
+                    input_src = comp
+                    bg_comp = True
+                else:
+                    compose_scene_frame(ref_src, pdir(pid) / bg_rel, comp, w, h,
+                                        place=pose_place(pose_name, shot))
+                    input_src = comp
+                    bg_comp = True
+            else:
+                compose_scene_frame(ref_src, pdir(pid) / bg_rel, comp, w, h,
+                                    place=pose_place(pose_name, shot))
+                input_src = comp
+                bg_comp = True
         except Exception as e:          # 抠图/合成失败就退回角色图，别把整条任务打死
             job_patch(job["id"], phase=f"背景合成失败，退回角色图：{e}", progress=5)
             input_src = resized
@@ -2335,7 +2493,9 @@ def run_keyframe_job(job: dict) -> None:
     wf_set(wf, "LoadImage", "image", ref)
 
     base = compose_prompt(shot, prm.get("prompt"), p)
-    prompt = build_keyframe_prompt(p, shot, ch, anchor, w, h, bool(bg_rel and prm.get("use_background", True)))
+    prompt = build_keyframe_prompt(p, shot, ch, anchor, w, h,
+                                   bool(bg_rel and prm.get("use_background", True)),
+                                   cast=team)
     if bg_obj and (bg_obj.get("desc") or "").strip():
         prompt += f"\n【背景档案】{bg_obj['desc'].strip()}"
     # 只改 KSampler 的正向文本，保留负向（含“别换脸/别换装”）
@@ -4186,23 +4346,37 @@ class Handler(BaseHTTPRequestHandler):
                                           "project": psave(p)})
                 if target == "still":
                     chars = p.get("characters") or []
-                    if not chars:
-                        # 角色名优先用调用方给的 name，其次从素材名推（光崽-坐下 → 光崽），
-                        # 最后才退回「主角」：否则分镜里 @角色：光崽 挂不上参考图
-                        nm = (body.get("name") or "").strip() \
-                            or _char_name_from(body.get("state_name")) or "主角"
-                        ch = {"id": uid("c", 5), "name": nm,
-                              "anchor": "", "still": None, "states": [], "state": None}
+                    p["characters"] = chars
+                    want = (body.get("name") or "").strip() \
+                        or _char_name_from(body.get("state_name")) or ""
+                    cid = (body.get("cid") or "").strip()
+                    ch = None
+                    created = False
+                    if cid:
+                        ch = next((c for c in chars if c["id"] == cid), None)
+                        if not ch:
+                            return self.err("角色不存在", 404)
+                    elif want:
+                        ch = _match_character(chars, want)
+                    if ch is None and want:
+                        # 多角色项目：拖第二、第三张角色图时按素材名新建角色，
+                        # 而不是覆盖第一位的定妆图（旧逻辑一律塞进 chars[0]，三角色只剩一个）。
+                        ch = {"id": uid("c", 5), "name": want, "anchor": "",
+                              "still": None, "states": [], "state": None}
                         chars.append(ch)
-                        p["characters"] = chars
-                    cid = body.get("cid") or chars[0]["id"]
-                    ch = next((c for c in chars if c["id"] == cid), None)
-                    if not ch:
-                        return self.err("角色不存在", 404)
+                        created = True
+                    if ch is None:
+                        if not chars:
+                            ch = {"id": uid("c", 5), "name": want or "主角", "anchor": "",
+                                  "still": None, "states": [], "state": None}
+                            chars.append(ch)
+                            created = True
+                        else:
+                            ch = chars[0]
                     st = ensure_char_state(ch, rel, body.get("state_name"))
                     ch["still"] = st["file"]
                     ch["state"] = st["id"]
-                    out = {"ok": True, "file": rel, "state": st,
+                    out = {"ok": True, "file": rel, "state": st, "created": created,
                            "character": ch, "project": psave(p)}
                     if _looks_like_scene_photo(pdir(pid) / rel):
                         out["warning"] = ("这张图看着是带场景的成品图，不是纯色/透明底的定妆图。"
