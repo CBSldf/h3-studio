@@ -84,6 +84,30 @@ curl -s -H "X-API-Key: $KEY" $BASE/api/ext/ping
 
 返回：`{ok, project{id, shots[{video, dur}], final{url, dur}}, jobs[{status, pos, ahead, eta_sec}], failed, elapsed}`。
 
+## 多角色
+
+`characters` 是一个数组，一部片子可以放几个角色就放几个。每个角色的 `images` 第一张是定妆图（正脸），后面的按 `state_name` 记为不同状态。
+
+```jsonc
+"characters": [
+  {"name": "主角A", "anchor": "银灰短发、黑色立领外套…", "images": ["a.png"], "state_name": "正面"},
+  {"name": "主角B", "anchor": "栗色长卷发、米色针织开衫…", "images": ["b.png"], "state_name": "正面"},
+  {"name": "主角C", "anchor": "浅金双马尾、藏青水手服…", "images": ["c.png"], "state_name": "正面"}
+],
+"shots": [
+  {"title": "S03 A 单人", "characters": ["主角A"], "scene": "书房，午后斜光。"},
+  {"title": "S07 三人对峙", "characters": ["主角A", "主角B", "主角C"],
+   "scene": "共享办公桌，三个人并排坐在桌前。"},
+  {"title": "S01 空镜", "scene": "桌面上没有任何人物，只有一台亮着的笔记本。"}
+]
+```
+
+规则：
+- **谁出场写谁**：`characters` 里没点到的角色不会被注入提示词。以前会把 `characters[0]` 当唯一主角无条件注入，拍第二个人会串成第一个人的脸。
+- **写了「没有任何人物」就是空镜**：`scene` 命中「没有任何人物 / 没有人影 / 空镜 / 不见人影」等词时不注入任何锚点，不会凭空画一个人进来。
+- **2–3 人同框会自动排位**：关键帧按合影思路横向排开、逐个抠白底叠进背景，按 z 序从后往前贴（中间那位先画，脸不会被两侧头发吃掉）。再多的人按均分排，画质会明显下降，不建议超过 3 个。
+- **多角色镜别传 `first_frame`**：多人合成底图当首帧，I2VA 会把整组人当成一张巨大人像重画一遍，出来是「背景 + 人形贴图」双影。多角色镜走 `use_omni_ref` 更稳，并在 `scene` 里补一句「从第一帧起三个人就都在画面里，各占画面宽度约三分之一」。
+
 ## 排队语义
 
 单卡串行。任务记录带 `pos`（0=正在跑，1=下一个）、`ahead`（前面还有几个）、`eta_sec`（还要等多久开始）。
