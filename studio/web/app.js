@@ -5,6 +5,16 @@ const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => Array.from(r.querySelectorAll(s));
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
+/* ── 离开视图就闭嘴 ────────────────────────────────────────────────
+   切回首页 / 换工程 / 换阶段，都只是把 #work 或 #stage 隐藏掉，<video>
+   还留在 DOM 里，浏览器照样解码照样响——「放着成片回主页，声音还在放」
+   就是这么来的。凡是离开当前视图，统一把所有媒体暂停。 */
+function stopMedia(root) {
+  $$('video,audio', root || document).forEach((m) => {
+    try { if (!m.paused) m.pause(); } catch (e) { /* 未就绪的元素忽略 */ }
+  });
+}
+
 const S = {
   state: null,
   lpBlock: 0,
@@ -377,6 +387,7 @@ function renderBoot() {
 /* ───────────────────────────── 打开项目 ───────────────────────────── */
 async function openProject(id, stage) {
   try {
+    stopMedia();                       // 换工程前先把上一个工程的播放器停掉
     const r = await api('/api/project/' + id);
     S.project = r.project;
     S.selShot = (r.project.shots[0] || {}).id || null;
@@ -619,6 +630,9 @@ function snapVideos(root) {
 
 function restoreVideos(snaps, root) {
   if (!snaps.length) return;
+  // 视图已经藏起来（回了首页 / 换了阶段）就别把声音接回来——否则每 2 秒
+  // 一次的轮询重绘都会让「已经关掉的」播放器重新开声。
+  if (root && root.hidden) return;
   $$('video', root).forEach((v) => {
     const s = snaps.find((x) => x.src === vidKey(v));
     if (!s) return;
@@ -735,6 +749,7 @@ function renderDrawer() {
 }
 
 function switchStage(stage) {
+  if (S.stage !== stage) stopMedia($('#stage') || document);   // 换阶段先停掉上一页在播的片子
   S.stage = stage;
   S.drawer = true;
   if (S.project) location.hash = `p=${S.project.id}&s=${stage}`;
@@ -744,6 +759,7 @@ function switchStage(stage) {
 function openStage(stage) { switchStage(stage); }
 
 function closeDrawer() {
+  stopMedia($('#stage') || document);
   S.drawer = false;
   if (S.project) location.hash = `p=${S.project.id}`;
   renderWork();
@@ -2813,7 +2829,7 @@ function openLibrary(cat, scope) {
 function closeLibrary() {
   LIB.open = false;
   const box = $('#libDrawer');
-  if (box) box.hidden = true;
+  if (box) { stopMedia(box); box.hidden = true; }
 }
 
 let libTimer;
@@ -2979,7 +2995,8 @@ function closeAssetModal() {
   const modal = $('#assetModal');
   if (modal) modal.hidden = true;
   const view = $('#assetView');
-  if (view) view.innerHTML = '';
+  // 只 hidden 不换内容的话，预览的 <video autoplay> / <audio> 会一直在后台响
+  if (view) { stopMedia(view); view.innerHTML = ''; }
 }
 
 function libUploadPick() {
@@ -3854,6 +3871,7 @@ function bindGlobal() {
   $('#bannerClose')?.addEventListener('click', () => $('#uBanner')?.remove());
   $('#navProjects')?.addEventListener('click', () => $('#projectSec')?.scrollIntoView({ behavior: 'smooth' }));
   $('#backBtn').addEventListener('click', () => {
+    stopMedia();                       // 成片还在播就先掐掉声音，再回首页
     S.project = null; S.selShot = null; S.drawer = false;
     closeLibrary(); closeAssetModal();
     $('#work').classList.add('hidden'); $('#boot').classList.remove('hidden');
