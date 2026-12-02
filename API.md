@@ -51,11 +51,36 @@ curl -s -H "X-API-Key: $KEY" $BASE/api/ext/ping
 `GET /api/state` 的 `projects[]` 和 `GET /api/ext/projects` 都会带 `group` 字段，
 前端按它分组显示、组内分页（每页 6 张）、可折叠。
 
+**空分类**（建好了但还没有画布）只存在浏览器 localStorage（`h3.projGroups`），
+服务端不存空组——分类名一旦没有任何画布引用，就没有地方可挂。所以网页上新建的空分类
+换台机器看不到，把画布移进去之后它才真正落到 `project.json` 里。
+
 ```bash
 # 把「前传系列」整组改名成「梁圣宇宙」
 curl -X POST "$BASE/api/projgroups" -H "X-API-Key: $KEY" -H 'Content-Type: application/json' \
      -d '{"from":"前传系列","to":"梁圣宇宙"}'
 ```
+
+### 末帧接力（上一镜还没出片时）
+
+`POST /api/project/{pid}/shot/{sid}/chain`：把上一镜的最后一帧设成本镜首帧。
+
+上一镜还没成片时**不会报错**，而是把接力意图记在 `shot.relay` 上：
+
+```json
+{ "ok": true, "waiting": true, "prev": "上一镜标题", "queued": true,
+  "hint": "「上一镜标题」正在排队/生成，出片后本镜自动接它的末帧" }
+```
+
+之后点生成（`POST .../shot/{sid}/gen`）时：
+
+- 上一镜已有成片 → 任务一开始就抽末帧、写进 `first_frame`，走 I2VA；
+- 上一镜还在排队 → 本镜任务**让回队尾**（状态回到 `queued`，phase 写「等 X 出片，先让出任务位」），
+  等它跑完再自动接帧，不算失败、不丢任务；
+- 上一镜根本没任务 → `gen` 会顺手把它排上，并在返回里带 `relay_note` 说明；
+- 已经有首帧（关键帧 / 手动上传）→ 接力意图自动作废，不会被末帧覆盖。
+
+等太久的兜底：让位 20 轮就停下并报中文错误，提示先确认上一镜能不能正常生成。
 
 ## 配音（IndexTTS-2.5 克隆音色）
 

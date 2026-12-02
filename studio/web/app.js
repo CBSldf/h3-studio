@@ -39,6 +39,8 @@ const S = {
   projFilter: '',     // 画布分类筛选（'' = 全部，'__none__' = 未分类）
   projPage: {},       // 每个分类当前显示第几页（每页 6 张画布）
   projSig: '',        // 启动页内容指纹，变了才重绘
+  projSelMode: false, // 多选模式（批量移动画布）
+  projSel: [],        // 多选模式下选中的画布 id
 };
 
 const STAGES = [
@@ -354,6 +356,7 @@ function closePhoneSheet() { const b = $('#phoneSheet'); if (b) b.hidden = true;
    折叠状态存 localStorage，刷新回来还是你收起来的样子。 */
 const PROJ_PER_PAGE = 6;
 const PROJ_FOLD_KEY = 'h3.projFold';
+const PROJ_GROUP_KEY = 'h3.projGroups';   // 自己建过、但可能还没画布的分类
 const PROJ_NONE = '__none__';        // 未分类的组 key（分类名里不允许出现下划线开头，够用）
 
 function projFoldMap() {
@@ -362,6 +365,15 @@ function projFoldMap() {
 }
 function saveProjFold(m) {
   try { localStorage.setItem(PROJ_FOLD_KEY, JSON.stringify(m)); } catch (_) {}
+}
+/* 分类名索引：分类只是画布上的标签，本身没有实体。手动建的空分类只能记在
+   浏览器里，否则「把最后一张拖走」分类就跟着消失了，下次想拖回来都没地方放。 */
+function projMeta() {
+  try { return JSON.parse(localStorage.getItem(PROJ_GROUP_KEY) || '{}') || {}; }
+  catch (_) { return {}; }
+}
+function saveProjMeta(m) {
+  try { localStorage.setItem(PROJ_GROUP_KEY, JSON.stringify(m)); } catch (_) {}
 }
 function projAll() { return (S.state && S.state.projects) || []; }
 
@@ -377,6 +389,8 @@ function projGroupNames() {
     const g = (p.group || '').trim();
     if (g) nums.set(g, (nums.get(g) || 0) + 1);
   });
+  // 手动建的空分类也要在下拉里，否则建完就"查无此组"
+  Object.keys(projMeta()).forEach((g) => { if (g && !nums.has(g)) nums.set(g, 0); });
   return [...nums.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0], 'zh'));
 }
 
@@ -424,8 +438,11 @@ function pageNums(cur, total) {
 
 function projCardHtml(p) {
   const g = (p.group || '').trim();
-  return `<div class="proj-item">
-    <div class="proj-card" data-pid="${p.id}" role="button" tabindex="0">
+  const picked = S.projSelMode && S.projSel.includes(p.id);
+  return `<div class="proj-item${picked ? ' picked' : ''}">
+    <div class="proj-card" data-pid="${p.id}" role="button" tabindex="0" draggable="true"
+      title="${S.projSelMode ? '点一下选中 / 取消' : '点开画布；也可以直接拖到别的分类里'}">
+      ${S.projSelMode ? `<span class="pchk">${picked ? '✓' : ''}</span>` : ''}
       <div class="proj-cover">
         ${p.cover ? `<img src="${poster(p.cover)}" alt="" loading="lazy">`
           : `<span>${esc(p.aspect || '9:16')} · 待生成</span>`}
@@ -468,6 +485,11 @@ function renderProjList() {
   if (!box) return;
   const all = projAll();
   const list = all.filter(projMatch);
+  // 搜索/筛选变了以后，之前选中的卡片可能已经不在眼前，别再让它被批量挪走
+  if (S.projSel.length) {
+    const visible = new Set(list.map((p) => p.id));
+    if (S.projSel.some((id) => !visible.has(id))) S.projSel = S.projSel.filter((id) => visible.has(id));
+  }
   const filtering = !!(S.projQ || S.projFilter);
   const hint = $('#recentHint');
   if (hint) {
@@ -480,13 +502,25 @@ function renderProjList() {
     const fa0 = $('#projFoldAll'); if (fa0) fa0.hidden = true;
     return;
   }
-  if (!list.length) {
+  if (!list.length && (S.projQ || !S.projFilter || S.projFilter === PROJ_NONE)) {
     box.innerHTML = '<div class="empty">没有匹配的画布。换个关键词，或者把分类切回「全部分类」。</div>';
+    renderProjBatch();
     return;
   }
 
   const fold = projFoldMap();
   const gs = projGrouped(list);
+  // 手动建的空分类也要露出来：它是拖拽的落点，藏起来等于让人没法往新建的分类里放东西。
+  // 位置排在「未分类」前面——未分类永远垫底，这是这一页的固定约定。
+  const used = new Set(gs.map((g) => g.name).filter(Boolean));
+  const extras = Object.keys(projMeta())
+    .filter((n) => n && !used.has(n) && (!filtering || S.projFilter === n))
+    .map((n) => ({ name: n, items: [], at: '' }));
+  if (extras.length) {
+    const last = gs[gs.length - 1];
+    if (last && !last.name) gs.splice(gs.length - 1, 0, ...extras);
+    else gs.push(...extras);
+  }
   // 画布不多的时候别自作聪明折叠（3 个组各 2 张还全收起来就太烦了），
   // 只有超过两屏（12 张）才默认把「非最近活跃」的组收起来。
   const dense = all.length > 12;
@@ -503,15 +537,17 @@ function renderProjList() {
     if (!folded) anyOpen = true;
     const slice = g.items.slice((pg - 1) * PROJ_PER_PAGE, pg * PROJ_PER_PAGE);
     return `<section class="pgrp${folded ? ' folded' : ''}" data-g="${esc(key)}">
-      <header class="pgrp-head"${filtering ? ' data-static="1"' : ` data-gfold="${esc(key)}"`}>
+      <header class="pgrp-head" data-gname="${esc(g.name || '')}"${filtering ? ' data-static="1"' : ` data-gfold="${esc(key)}"`}>
         <span class="pgrp-caret">▾</span>
         <b>${esc(g.name || '未分类')}</b>
         <span class="pgrp-n">${g.items.length}</span>
         ${pages > 1 ? `<span class="pgrp-page">第 ${pg}/${pages} 页</span>` : ''}
-        ${g.name ? `<button class="pgrp-edit" data-gedit="${esc(g.name)}" title="重命名 / 合并这个分类">✎</button>` : ''}
+        ${g.name ? `<button class="pgrp-edit" data-gedit="${esc(g.name)}" title="重命名 / 合并这个分类">✎</button>
+          <button class="pgrp-dis" data-gdis="${esc(g.name)}" title="解散这个分类（画布移到「未分类」）">✕</button>` : ''}
       </header>
       <div class="pgrp-body">
-        <div class="proj-grid">${slice.map(projCardHtml).join('')}</div>
+        ${g.items.length ? `<div class="proj-grid">${slice.map(projCardHtml).join('')}</div>`
+          : '<div class="pgrp-empty">这个分类还是空的 · 把上面的画布拖进来</div>'}
         ${pages > 1 ? `<div class="pgrp-pager">${pageNums(pg, pages).map((n) => (n === '…'
           ? '<span>…</span>'
           : `<button data-gpage="${esc(key)}" data-p="${n}" class="${n === pg ? 'on' : ''}">${n}</button>`)).join('')}</div>` : ''}
@@ -521,6 +557,7 @@ function renderProjList() {
 
   const fa = $('#projFoldAll');
   if (fa) { fa.hidden = false; fa.textContent = anyOpen ? '全部折叠' : '全部展开'; }
+  renderProjBatch();
 }
 
 function renderBoot() {
@@ -545,6 +582,8 @@ function bindProjList() {
     if (gset) { ev.stopPropagation(); openGroupSheet(gset.dataset.gset); return; }
     const edit = ev.target.closest('[data-gedit]');
     if (edit) { ev.stopPropagation(); startGroupRename(edit.closest('.pgrp')); return; }
+    const dis = ev.target.closest('[data-gdis]');
+    if (dis) { ev.stopPropagation(); dissolveGroup(dis.dataset.gdis); return; }
     const pg = ev.target.closest('[data-gpage]');
     if (pg) { S.projPage[pg.dataset.gpage] = +pg.dataset.p; renderProjList(); return; }
     const head = ev.target.closest('[data-gfold]');
@@ -558,11 +597,61 @@ function bindProjList() {
       return;
     }
     const card = ev.target.closest('.proj-card');
-    if (card) openProject(card.dataset.pid);
+    if (card) {
+      if (S.projSelMode) toggleProjSel(card.dataset.pid);
+      else openProject(card.dataset.pid);
+    }
   });
   box.addEventListener('keydown', (ev) => {
     const card = ev.target.closest('.proj-card');
-    if (card && (ev.key === 'Enter' || ev.key === ' ')) { ev.preventDefault(); openProject(card.dataset.pid); }
+    if (card && (ev.key === 'Enter' || ev.key === ' ')) {
+      ev.preventDefault();
+      if (S.projSelMode) toggleProjSel(card.dataset.pid);
+      else openProject(card.dataset.pid);
+    }
+  });
+
+  /* 拖拽归类：把卡片拖到任意分组（含「未分类」和空分类）就完成移动。
+     手机上没有 HTML5 拖拽，走卡片上的分类标签，两条路都能到。 */
+  box.addEventListener('dragstart', (ev) => {
+    const card = ev.target.closest('.proj-card');
+    if (!card) return;
+    box.dataset.dragPid = card.dataset.pid;
+    try {
+      ev.dataTransfer.setData('text/plain', card.dataset.pid);
+      ev.dataTransfer.effectAllowed = 'move';
+    } catch (_) {}
+    card.classList.add('dragging');
+  });
+  box.addEventListener('dragend', () => {
+    box.dataset.dragPid = '';
+    $$('.proj-card.dragging', box).forEach((c) => c.classList.remove('dragging'));
+    $$('.pgrp.dropon', box).forEach((s) => s.classList.remove('dropon'));
+  });
+  box.addEventListener('dragover', (ev) => {
+    if (!box.dataset.dragPid) return;
+    const sec = ev.target.closest('.pgrp');
+    if (!sec) return;
+    ev.preventDefault();
+    if (ev.dataTransfer) ev.dataTransfer.dropEffect = 'move';
+    if (!sec.classList.contains('dropon')) {
+      $$('.pgrp.dropon', box).forEach((s) => s.classList.remove('dropon'));
+      sec.classList.add('dropon');
+    }
+  });
+  box.addEventListener('dragleave', (ev) => {
+    const sec = ev.target.closest('.pgrp');
+    if (sec && !sec.contains(ev.relatedTarget)) sec.classList.remove('dropon');
+  });
+  box.addEventListener('drop', (ev) => {
+    const sec = ev.target.closest('.pgrp');
+    const pid = box.dataset.dragPid;
+    if (!sec || !pid) return;
+    ev.preventDefault();
+    box.dataset.dragPid = '';
+    sec.classList.remove('dropon');
+    const g = sec.dataset.g === PROJ_NONE ? '' : (sec.dataset.g || '');
+    moveProjTo(pid, g);
   });
 }
 
@@ -596,27 +685,60 @@ function bindProjTools() {
     renderProjList();
   });
   $('#projFoldAll')?.addEventListener('click', toggleFoldAll);
+  $('#projNewGroup')?.addEventListener('click', openNewGroup);
+  $('#projSelMode')?.addEventListener('click', () => {
+    S.projSelMode = !S.projSelMode;
+    if (!S.projSelMode) S.projSel = [];
+    renderProjList();
+    if (S.projSelMode) toast('多选模式：点画布选中，选完点「移到分类」一次搞定');
+  });
+  $('#projBatchMove')?.addEventListener('click', () => {
+    if (!S.projSel.length) { toast('先点几张画布选中它们', true); return; }
+    openGroupSheetFor(S.projSel.slice(), `已选 ${S.projSel.length} 张画布`);
+  });
+  $('#projBatchAll')?.addEventListener('click', () => {
+    const ids = $$('#projList .proj-card').map((c) => c.dataset.pid);
+    if (S.projSel.length === ids.length) S.projSel = [];
+    else S.projSel = ids.slice();
+    renderProjList();
+  });
+  $('#projBatchEnd')?.addEventListener('click', () => {
+    S.projSelMode = false;
+    S.projSel = [];
+    renderProjList();
+  });
   bindProjList();
 
   const layer = $('#gsetLayer');
   layer?.addEventListener('click', (e) => {
     if (e.target.id === 'gsetLayer') { closeGroupSheet(); return; }
     const bk = e.target.closest('[data-gpick]');
-    if (bk && gsetPid) setProjGroup(gsetPid, bk.dataset.gpick);
+    if (bk && gsetPids.length) setProjGroupMany(gsetPids, bk.dataset.gpick);
   });
   $('#gsetClose')?.addEventListener('click', closeGroupSheet);
   const addNew = () => {
     const v = ($('#gsetNew').value || '').trim().slice(0, 24);
     if (!v) { toast('先写个分类名', true); return; }
-    if (gsetPid) setProjGroup(gsetPid, v);
+    if (gsetPids.length) setProjGroupMany(gsetPids, v);
   };
   $('#gsetAdd')?.addEventListener('click', addNew);
   $('#gsetNew')?.addEventListener('keydown', (e) => {
     if (e.key === 'Enter') { e.preventDefault(); addNew(); }
   });
+  // 新建分类浮层
+  const nl = $('#gnewLayer');
+  nl?.addEventListener('click', (e) => { if (e.target.id === 'gnewLayer') closeNewGroup(); });
+  $('#gnewOk')?.addEventListener('click', createGroup);
+  $('#gnewClose')?.addEventListener('click', closeNewGroup);
+  $('#gnewName')?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') { e.preventDefault(); createGroup(); }
+  });
   document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape') return;
     const l = $('#gsetLayer');
-    if (e.key === 'Escape' && l && !l.hidden) closeGroupSheet();
+    if (l && !l.hidden) { closeGroupSheet(); return; }
+    const n = $('#gnewLayer');
+    if (n && !n.hidden) closeNewGroup();
   });
 }
 
@@ -632,15 +754,19 @@ async function delProj(pid) {
   } catch (e) { toast('删除失败：' + e.message, true); }
 }
 
-/* ── 归类浮层 ── */
-let gsetPid = null;
+/* ── 归类浮层：单张 / 批量共用 ── */
+let gsetPids = [];
 
-function openGroupSheet(pid) {
-  const p = projAll().find((x) => x.id === pid);
-  if (!p) return;
-  gsetPid = pid;
-  const cur = (p.group || '').trim();
-  $('#gsetName').textContent = p.name || '画布';
+function openGroupSheet(pid) { openGroupSheetFor([pid]); }
+
+function openGroupSheetFor(pids, title) {
+  if (!pids || !pids.length) return;
+  gsetPids = pids.slice();
+  const first = projAll().find((x) => x.id === gsetPids[0]);
+  if (!first) return;
+  // 批量时不预选任何分类（几张画布本来就可能分属不同分类）
+  const cur = gsetPids.length === 1 ? (first.group || '').trim() : '';
+  $('#gsetName').textContent = title || first.name || '画布';
   $('#gsetNew').value = '';
   const gs = projGroupNames();
   const rows = gs.map(([g, n]) =>
@@ -650,7 +776,7 @@ function openGroupSheet(pid) {
   }
   $('#gsetList').innerHTML = rows.join('');
   // 「移出分类」不跟着列表滚：列表长了它会被挤出可视区，用户找不到怎么取消分类
-  $('#gsetOff').innerHTML = cur
+  $('#gsetOff').innerHTML = (cur || gsetPids.length > 1)
     ? '<button data-gpick=""><i></i>移出分类<em>未分类</em></button>' : '';
   $('#gsetLayer').hidden = false;
   setTimeout(() => $('#gsetNew').focus(), 30);
@@ -659,26 +785,165 @@ function openGroupSheet(pid) {
 function closeGroupSheet() {
   const l = $('#gsetLayer');
   if (l) l.hidden = true;
-  gsetPid = null;
+  gsetPids = [];
 }
 
-async function setProjGroup(pid, g) {
+/* 拖拽 / 批量都走这里：先本地改完立刻重绘，服务端在后台跟上 */
+async function moveProjTo(pid, g) {
+  const p = projAll().find((x) => x.id === pid);
+  if (!p || (p.group || '') === g) { renderProjList(); return; }
+  const old = p.group || '';
+  p.group = g;
+  if (g) rememberGroup(g);
+  renderProjTools();
+  renderProjList();
   try {
-    const r = await api('/api/project/' + pid, { method: 'PATCH', body: { group: g } });
-    const p = projAll().find((x) => x.id === pid);
-    if (p) p.group = (r.project || {}).group || '';
-    closeGroupSheet();
+    await api('/api/project/' + pid, { method: 'PATCH', body: { group: g } });
+    toast(g ? `已移到「${g}」` : '已移出分类');
+  } catch (e) {
+    p.group = old;
     renderProjTools();
     renderProjList();
-    toast(g ? `已归到「${g}」` : '已移出分类');
-  } catch (e) { toast('设置失败：' + e.message, true); }
+    toast('移动失败：' + e.message, true);
+  }
+}
+
+async function setProjGroupMany(ids, g) {
+  const list = (ids || []).slice();
+  if (!list.length) return;
+  const before = list.map((id) => (projAll().find((x) => x.id === id) || {}).group || '');
+  list.forEach((id) => {
+    const p = projAll().find((x) => x.id === id);
+    if (p) p.group = g;
+  });
+  if (g) rememberGroup(g);
+  closeGroupSheet();
+  clearProjSel(true);
+  renderProjTools();
+  renderProjList();
+  try {
+    for (const id of list) {
+      await api('/api/project/' + id, { method: 'PATCH', body: { group: g } });
+    }
+    toast(g ? `${list.length} 张画布已移到「${g}」` : `${list.length} 张画布已移出分类`);
+    refreshState().then(() => { renderProjTools(); renderProjList(); }).catch(() => {});
+  } catch (e) {
+    list.forEach((id, i) => {
+      const p = projAll().find((x) => x.id === id);
+      if (p) p.group = before[i];
+    });
+    renderProjTools();
+    renderProjList();
+    toast('移动失败：' + e.message, true);
+  }
+}
+
+function setProjGroup(pid, g) { return setProjGroupMany([pid], g); }
+
+/* ── 分类本身的管理：新建 / 记住 / 解散 ── */
+function rememberGroup(name) {
+  if (!name) return;
+  const m = projMeta();
+  if (m[name]) return;
+  m[name] = { created: new Date().toISOString() };
+  saveProjMeta(m);
+}
+function forgetGroup(name) {
+  const m = projMeta();
+  if (!(name in m)) return;
+  delete m[name];
+  saveProjMeta(m);
+}
+
+function openNewGroup() {
+  const l = $('#gnewLayer');
+  if (!l) return;
+  $('#gnewName').value = '';
+  l.hidden = false;
+  setTimeout(() => $('#gnewName').focus(), 30);
+}
+function closeNewGroup() {
+  const l = $('#gnewLayer');
+  if (l) l.hidden = true;
+}
+function createGroup() {
+  const name = ($('#gnewName').value || '').trim().slice(0, 24);
+  if (!name) { toast('先给分类起个名字', true); return; }
+  if (projGroupNames().some(([g]) => g === name)) {
+    closeNewGroup();
+    toast(`已经有「${name}」这个分类了，直接把画布拖进去就行`);
+    return;
+  }
+  rememberGroup(name);
+  // 刚建的分类默认展开：不展开的话用户看不到空位，也不知道往哪拖
+  const fold = projFoldMap();
+  fold[name] = 0;
+  saveProjFold(fold);
+  closeNewGroup();
+  renderProjTools();
+  renderProjList();
+  toast(`分类「${name}」建好了：把画布拖进去，或用多选批量移`);
+}
+
+async function dissolveGroup(name) {
+  if (!name) return;
+  const n = projAll().filter((p) => (p.group || '') === name).length;
+  const msg = n
+    ? `解散分类「${name}」？\n${n} 张画布会移到「未分类」，画布本身不会被删。`
+    : `删除空分类「${name}」？`;
+  if (!confirm(msg)) return;
+  const hit = projAll().filter((p) => (p.group || '') === name);
+  hit.forEach((p) => { p.group = ''; });
+  forgetGroup(name);
+  const fold = projFoldMap();
+  delete fold[name];
+  saveProjFold(fold);
+  if (S.projFilter === name) S.projFilter = '';
+  renderProjTools();
+  renderProjList();
+  try {
+    const r = await api('/api/projgroups', { method: 'POST', body: { from: name, to: '' } });
+    toast(r.changed ? `分类已解散，${r.changed} 张画布移到未分类` : '分类已删除');
+  } catch (e) {
+    hit.forEach((p) => { p.group = name; });
+    rememberGroup(name);
+    renderProjTools();
+    renderProjList();
+    toast('解散失败：' + e.message, true);
+  }
+}
+
+/* ── 多选批量移动 ── */
+function toggleProjSel(pid) {
+  const at = S.projSel.indexOf(pid);
+  if (at >= 0) S.projSel.splice(at, 1);
+  else S.projSel.push(pid);
+  renderProjList();
+}
+function clearProjSel(keepMode) {
+  S.projSel = [];
+  if (!keepMode) S.projSelMode = false;
+  renderProjBatch();
+}
+function renderProjBatch() {
+  const bar = $('#projBatch');
+  const btn = $('#projSelMode');
+  if (btn) {
+    btn.classList.toggle('on', !!S.projSelMode);
+    btn.textContent = S.projSelMode ? '退出多选' : '多选';
+  }
+  if (!bar) return;
+  bar.hidden = !S.projSelMode;
+  const n = $('#projBatchN');
+  if (n) n.textContent = S.projSel.length ? `已选 ${S.projSel.length} 张` : '点画布选中，可批量移动';
 }
 
 /* 改名用组头内联输入框，不要 prompt：系统弹窗在网页里又丑又不能撤销 */
 function startGroupRename(sec) {
   if (!sec || sec.querySelector('.pgrp-in')) return;
   const head = sec.querySelector('.pgrp-head');
-  const from = head?.dataset.gfold || '';
+  // 搜索/筛选时组头是静态的（没有 data-gfold），名字要从 data-gname 取
+  const from = head?.dataset.gfold || head?.dataset.gname || '';
   const b = head?.querySelector('b');
   if (!from || !b) return;
   const inp = document.createElement('input');
@@ -718,6 +983,15 @@ async function renameGroup(from, dst) {
     delete fold[from];
     saveProjFold(fold);
   }
+  // 分类名索引跟着改：空分类改名后不能凭空消失
+  const meta = projMeta();
+  if (meta[from] || !hit.length) {
+    const rec = meta[from] || { created: new Date().toISOString() };
+    delete meta[from];
+    meta[dst] = meta[dst] || rec;
+    saveProjMeta(meta);
+  }
+  rememberGroup(dst);
   renderProjTools();
   renderProjList();
   try {
@@ -1640,6 +1914,7 @@ function shotEditor(s, i) {
       <span class="shot-no">S${String(i + 1).padStart(2, '0')}</span>
       <input class="shot-title" data-f="title" value="${esc(s.title)}" spellcheck="false">
       <span class="chip ${s.active_take ? 'ok' : ''}">${s.active_take ? '已成片' : '待生成'} · ${fmt(s.duration)} · ${px(s)}</span>
+      ${s.relay ? '<span class="chip warn" title="点生成后会等上一镜出片，再自动接它的末帧">接力 · 等上一镜</span>' : ''}
       <button class="btn sm ghost" data-act="shotdetail" title="展开本镜完整提示词与引用图片">详情</button>
       <button class="btn sm primary" data-act="gen">生成</button>
     </div>
@@ -1893,8 +2168,9 @@ function boardCard(s, i) {
     ? `<img src="${takePoster(S.project.id, take)}" alt="" loading="lazy" onerror="this.dataset.r=1">`
     : (s.first_frame ? `<img src="/media/${S.project.id}/${s.first_frame}" alt="" loading="lazy">` : `<span>${s.takes.length ? '生成中…' : '未生成'}</span>`);
   const badge = take ? `<span class="chip ok">${take.note || '成片'}</span>`
-    : (s.first_frame ? '<span class="chip">首帧已锚定</span>'
-      : (hasCharacter() ? '<span class="chip">角色图作全能参考</span>' : ''));
+    : (s.relay ? '<span class="chip warn" title="点生成后会等上一镜出片，再自动接它的末帧">接力 · 等上一镜</span>'
+      : (s.first_frame ? '<span class="chip">首帧已锚定</span>'
+        : (hasCharacter() ? '<span class="chip">角色图作全能参考</span>' : '')));
   return `
   <div class="bcard ${S.selShot === s.id ? 'sel' : ''}" data-sid="${s.id}">
     <div class="bthumb" data-act="focus" style="aspect-ratio:${S.project.width}/${S.project.height}">
@@ -2766,7 +3042,8 @@ async function genShot(sid, extra = {}) {
   if (!anchorGuard()) return;
   try {
     const r = await api(`/api/project/${S.project.id}/shot/${sid}/gen`, { method: 'POST', body: extra });
-    toast(queueToast(r.job));
+    // 接力要等上一镜时，先说清「会等它出片再自动接末帧」——比排队位次更重要
+    toast(r.relay_note || queueToast(r.job));
     S.stage = 'line'; S.drawer = true; renderWork();
     refreshState().catch(() => {});
   } catch (e) { toast('入队失败：' + e.message, true); }
@@ -2830,7 +3107,10 @@ async function showGenModal(sid) {
   const dur = GEN_PREF.duration || shot.duration || 5;
   // 已经有首帧（关键帧 / 接力帧）时默认走 I2VA，从这张图起手；
   // 之前会把上次勾过的「全能参考」一直记住，勾着就静默丢掉首帧，白等 80 秒
-  const hasFF = !!shot.first_frame;
+  // 接力待兑现（上一镜还没出片）也按「有首帧」处理：勾了全能参考，等上一镜
+  // 出来接上末帧也会被绕过去，接力等于白点。
+  const relayPending = !!(shot.relay && shot.relay.from);
+  const hasFF = !!shot.first_frame || relayPending;
   const omniOn = hasFF ? false : !!GEN_PREF.omni;
   const idx = (p.shots || []).findIndex((s) => s.id === shot.id) + 1;
   const shotNo = 'S' + String(idx).padStart(2, '0');
@@ -2882,7 +3162,8 @@ async function showGenModal(sid) {
       <label class="gen-chk"><input type="checkbox" id="genOmni" ${omniOn ? 'checked' : ''}>
         用全能参考（角色图 / 场景图分别作为参考图送入 H3）</label>
       <div class="hint" id="genHint" style="margin-top:6px">正在读取本镜会用到哪些参考图…</div>
-      ${hasFF ? '<div class="hint" style="color:#f2b968">本镜已有首帧：默认从这张关键帧起手（I2VA），勾上面「全能参考」会忽略首帧。</div>' : ''}
+      ${relayPending ? `<div class="hint" style="color:#f2b968">本镜是「末帧接力」：上一镜出片后自动接它的末帧起手。现在排队也不会跑空，任务会等它出来再开机。</div>`
+        : (hasFF ? '<div class="hint" style="color:#f2b968">本镜已有首帧：默认从这张关键帧起手（I2VA），勾上面「全能参考」会忽略首帧。</div>' : '')}
     </div>
 
     <div class="row" style="margin-top:12px;justify-content:flex-end">
@@ -2913,6 +3194,14 @@ async function showGenModal(sid) {
     const ff = (r.refs && r.refs.first_frame_url) || '';
     const on = !!$('#genOmni')?.checked;
     const names = refs.map((x) => esc(x.label || x.role || '')).join('、');
+    // 接力先说话：这时候既没有首帧、也不该走全能参考，说「用角色图起手」会误导
+    if (r.relay) {
+      const pv = esc(r.relay.prev || '上一镜');
+      el.innerHTML = `末帧接力：等 S${String(r.relay.prev_index || 1).padStart(2, '0')}「${pv}」出片后，
+        自动抽它的最后一帧当本镜首帧起手${r.relay.ready ? '（它已经出片，马上就能接）'
+          : (r.relay.queued ? '（它正在排队/生成）' : '（它还没排任务，点开始时会把上一镜也排上）')}`;
+      return;
+    }
     if (on) {
       el.innerHTML = refs.length
         ? `全能参考：送 <b>${refs.length}</b> 张图（${names}），首帧不参与`
@@ -3129,7 +3418,12 @@ async function chainFromPrev(sid) {
   try {
     const r = await api(`/api/project/${S.project.id}/shot/${sid}/chain`, { method: 'POST', body: {} });
     S.project = r.project; renderWork();
-    toast('已把上一镜末帧设为本镜首帧');
+    if (r.waiting) {
+      // 上一镜还没出片：不再报错，把接力意图记在镜头上，生成时自动兑现
+      toast(r.hint || '上一镜还没出片：已记下，点生成时会等它出片后自动接末帧');
+    } else {
+      toast('已把上一镜末帧设为本镜首帧');
+    }
   } catch (e) { toast(e.message, true); }
 }
 

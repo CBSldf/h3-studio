@@ -2201,12 +2201,144 @@ def job_wait(job: dict, pid: str) -> dict:
         time.sleep(1.5)
 
 
+class RelayYield(Exception):
+    """本镜要等上一镜出片：任务让回队尾，别把它当失败。"""
+
+
+RELAY_WAIT_MAX = 2700.0     # 一条任务最多为接力让位/等待 45 分钟（够跑 6~8 条镜头）
+RELAY_MAX_YIELD = 20        # 让位次数上限，防止配置错时无限来回
+
+
+def prev_shot_of(p: dict, sid: str) -> dict | None:
+    """接力永远接「分镜列表里的前一镜」，不是按时间或名字猜。"""
+    ids = [s.get("id") for s in (p.get("shots") or [])]
+    if sid not in ids:
+        return None
+    i = ids.index(sid)
+    return p["shots"][i - 1] if i > 0 else None
+
+
+def shot_best_take(shot: dict) -> dict | None:
+    """这一镜「现在能拿出来用」的那条 take：优先采用中的，否则最后一条。"""
+    ts = shot.get("takes") or []
+    if not ts:
+        return None
+    return next((t for t in ts if t.get("id") == shot.get("active_take")), None) or ts[-1]
+
+
+def grab_last_frame(pid: str, shot: dict, prefix: str) -> str:
+    """抽某镜成片的最后一帧，返回相对工程目录的路径。"""
+    name = shot.get("title") or "上一镜"
+    tk = shot_best_take(shot)
+    if not tk:
+        raise RuntimeError(f"「{name}」还没有成片")
+    src = pdir(pid) / (tk.get("file") or "")
+    if not src.is_file():
+        raise RuntimeError(f"「{name}」的成片文件找不到了，先重新生成它")
+    info = probe(src)
+    out = pdir(pid) / "frames" / f"{prefix}_{tk['id']}.png"
+    ff_frame(src, max(0.0, float(info["dur"]) - 1.0 / FPS), out)
+    return str(out.relative_to(pdir(pid))).replace("\\", "/")
+
+
+def live_video_job(pid: str, sid: str) -> dict | None:
+    """这一镜还有没有在排队/在跑的视频任务（用来判断「它到底会不会出片」）。"""
+    with JLOCK:
+        for jid in list(JORDER):
+            j = JOBS.get(jid)
+            if not j or j.get("status") not in ("queued", "running"):
+                continue
+            prm = j.get("params") or {}
+            if (j.get("project") or "") != pid or prm.get("shot") != sid:
+                continue
+            if str(j.get("kind") or "").startswith(("take", "repair_")):
+                return j
+    return None
+
+
+def clear_relay(shot: dict) -> None:
+    """用户自己给了首帧（关键帧/上传/资产库投放）时，接力意图作废。"""
+    shot.pop("relay", None)
+
+
+def relay_prepare(p: dict, pid: str, shot: dict, job: dict) -> None:
+    """把「接上一镜末帧」落实成本镜的 first_frame。
+
+    剧本阶段点接力时，上一镜大概率还在排队或者压根还没开始。这条意图先记在
+    shot["relay"] 上，等任务真正轮到再兑现：
+      · 上一镜已有成片     → 抽末帧当首帧，照常往下跑；
+      · 上一镜还在排队     → 抛 RelayYield 让回队尾，等它先跑（队列是串行的，
+                             死等只会两个任务互相等死）；
+      · 上一镜根本没任务   → 说清楚该先做什么，而不是让用户干等 45 分钟。
+    """
+    relay = shot.get("relay") or {}
+    if not relay:
+        return
+    ff = (shot.get("first_frame") or "").strip()
+    if ff and (pdir(pid) / ff).is_file():
+        clear_relay(shot)
+        psave(p)
+        return
+    prev = prev_shot_of(p, shot.get("id"))
+    if not prev:
+        clear_relay(shot)
+        psave(p)
+        raise RuntimeError("这是第一镜，前面没有可接力的画面：直接生成，或先给它一个首帧")
+    prev_name = prev.get("title") or "上一镜"
+
+    if shot_best_take(prev):
+        rel = grab_last_frame(pid, prev, f"relay_{shot['id']}")
+        shot["first_frame"] = rel
+        clear_relay(shot)
+        psave(p)
+        # 记在参数上：本次就是「接上一镜末帧」，全能参考要让位给这张首帧
+        job.setdefault("params", {})["relay_frame"] = rel
+        job_patch(job["id"], phase=f"已接「{prev_name}」末帧", progress=2)
+        return
+
+    live = live_video_job(pid, prev.get("id"))
+    if not live:
+        raise RuntimeError(
+            f"「{prev_name}」还没有成片，也没有在排队：先给上一镜点一次生成，"
+            "或者本镜改用关键帧 / 上传首帧。")
+
+    tries = int(job.get("relay_tries") or 0) + 1
+    job["relay_tries"] = tries
+    if tries > RELAY_MAX_YIELD:
+        raise RuntimeError(
+            f"等「{prev_name}」出片等了 {RELAY_MAX_YIELD} 轮还没等到："
+            "先确认上一镜能正常生成，再回来点本镜。")
+    raise RelayYield(f"等「{prev_name}」出片，先让出任务位（第 {tries} 次）")
+
+
+def relay_gen_note(p: dict, pid: str, shot: dict, user: str = "") -> str:
+    """点「生成」时先处理末帧接力，返回一句要告诉用户的话（不需要说明时为空）。
+
+    上一镜还没出片、也没排队时，顺手把它排上：否则本镜等的是一个永远不会来的东西。
+    """
+    prev = prev_shot_of(p, shot.get("id"))
+    if not prev or not (shot.get("relay") or {}).get("from") or shot_best_take(prev):
+        return ""
+    pname = prev.get("title") or "上一镜"
+    if live_video_job(pid, prev["id"]):
+        return f"上一镜「{pname}」出片后，本镜自动接它的末帧生成"
+    job_new("take", f"{p['name']} · {pname}", pid, {"shot": prev["id"]},
+            est=300, user=user)
+    return f"上一镜「{pname}」还没出片，已先把它排上；它出来后本镜自动接末帧生成"
+
+
 def run_shot_job(job: dict, kind: str) -> None:
     """kind: take / repair_window / repair_tail / repair_fresh"""
     prm = job["params"]
     pid, sid = job["project"], prm["shot"]
     p = pload(pid)
     shot = find_shot(p, sid)
+
+    # 末帧接力：剧本阶段就点了「接力」时上一镜常常还没出片。以前这里直接报
+    # 「上一镜还没有成片」，用户只能盯着屏幕等它跑完再点一次。现在接力意图
+    # 记在 shot["relay"] 上，轮到这条任务时再兑现（详见 relay_prepare）。
+    if kind in ("take", "repair_window", "repair_tail", "repair_fresh"):
+        relay_prepare(p, pid, shot, job)
 
     if not comfy.server_alive(CFG):
         job_patch(job["id"], phase="启动渲染服务…", progress=2)
@@ -2222,6 +2354,9 @@ def run_shot_job(job: dict, kind: str) -> None:
     omni_uploaded: list[str] = []
     omni_mode = kind not in ("repair_window", "repair_tail") and \
         prm.get("use_omni_ref", not (shot.get("first_frame") or "").strip())
+    if prm.get("relay_frame"):
+        # 接力帧就是这一镜的构图依据，不能被「全能参考」顶掉（顶掉就等于没接上）
+        omni_mode = False
     if omni_mode:
         omni_specs = omni_reference_specs(p, shot, prm)
 
@@ -2737,6 +2872,7 @@ def run_keyframe_job(job: dict) -> None:
     p = pload(pid)
     shot = find_shot(p, sid)
     shot["first_frame"] = rel
+    clear_relay(shot)          # 关键帧就是新的锚点，接力意图作废
     shot.setdefault("keyframe", {})
     shot["keyframe"].update({"file": rel, "character": ch["id"], "state": state_id,
                              "prompt": prompt, "seed": seed, "background": bg_rel,
@@ -2843,6 +2979,16 @@ def worker_loop() -> None:
                 run_shot_job(j, j["kind"])
             job_patch(jid, status="done", elapsed=round(time.time() - t0, 1))
             job_patch(jid, phase=j.get("phase") if j.get("phase") == "完成" else "完成")
+        except RelayYield as e:
+            # 末帧接力时上一镜还排在后面：把自己挪到队尾，等它先跑完再回来接帧。
+            # 不能算失败——任务一条都没丢，只是换个次序。
+            with JLOCK:
+                if jid in JORDER:
+                    JORDER.remove(jid)
+                    JORDER.append(jid)
+            job_patch(jid, status="queued", progress=0, started=None, phase=str(e))
+            JQ.put(jid)
+            continue
         except Exception as e:
             msg = str(e) or e.__class__.__name__
             # 业务错误都是我们自己写的整句中文；出现纯英文/异常类名说明是内部 bug。
@@ -2854,7 +3000,9 @@ def worker_loop() -> None:
             if os.environ.get("STUDIO_DEBUG"):
                 traceback.print_exc()
         finally:
-            job_patch(jid, ended=now_s())
+            # 让位的任务还是 queued，不能给它盖「结束时间」
+            if (JOBS.get(jid) or {}).get("status") != "queued":
+                job_patch(jid, ended=now_s())
 
 
 # --------------------------------------------------------------- 安全路径
@@ -3802,11 +3950,22 @@ class Handler(BaseHTTPRequestHandler):
             if omni_specs:
                 bind = omni_binding_text(omni_specs)
                 send_prompt = (final.rstrip() + "\n\n" + bind) if override else (bind + "\n\n" + final)
+            # 接力意图：生成弹窗要说清「这一镜在等上一镜的末帧」，而不是
+            # 显示成「没有首帧，会用角色图起手」
+            relay_info = None
+            if (shot.get("relay") or {}).get("from"):
+                pv = prev_shot_of(p, shot["id"])
+                if pv:
+                    relay_info = {"prev": pv.get("title") or "上一镜",
+                                  "prev_index": [x.get("id") for x in p["shots"]].index(pv["id"]) + 1,
+                                  "ready": bool(shot_best_take(pv)),
+                                  "queued": bool(live_video_job(pid, pv["id"]))}
             return self.json_out({
                 "ok": True, "final_prompt": final, "composed": composed,
                 "auto_final": auto_final, "overridden": bool(override),
                 "style": style, "anchor": ca,
                 "send_prompt": send_prompt, "omni_mode": bool(omni_specs),
+                "relay": relay_info,
                 "shot": {"id": shot["id"], "title": shot.get("title") or "",
                          "prompt": shot.get("prompt") or "", "final_prompt": shot.get("final_prompt") or "",
                          "active_take": shot.get("active_take"), "takes": len(shot.get("takes") or [])},
@@ -4524,6 +4683,7 @@ class Handler(BaseHTTPRequestHandler):
                     sid = body.get("sid") or shots[0]["id"]
                     shot = find_shot(p, sid)
                     shot["first_frame"] = rel
+                    clear_relay(shot)
                     return self.json_out({"ok": True, "file": rel, "shot": shot,
                                           "project": psave(p)})
                 if target == "still":
@@ -4765,6 +4925,9 @@ class Handler(BaseHTTPRequestHandler):
                           "width", "height", "seed", "first_frame", "note", "status", "place"):
                     if k in body:
                         shot[k] = body[k]
+                # 自己给了首帧，就别再惦记接力了
+                if (body.get("first_frame") or "").strip():
+                    clear_relay(shot)
                 return self.json_out({"ok": True, "shot": shot, "project": psave(p)})
             if method == "DELETE" and not action:
                 p["shots"] = [s for s in p["shots"] if s["id"] != sid]
@@ -4792,9 +4955,15 @@ class Handler(BaseHTTPRequestHandler):
                 shot["active_take"] = tid
                 return self.json_out({"ok": True, "project": psave(p)})
             if action == "gen":
+                # 末帧接力：上一镜还没出片时不要当场拦下来，把「等它」的活交给任务自己
+                # （run_shot_job → relay_prepare），这里只负责把没排队的上一镜补上。
+                note = relay_gen_note(p, pid, shot, uname)
                 j = job_new("take", f"{p['name']} · {shot['title']}",
                             pid, {"shot": sid, **body}, est=300, user=uname)
-                return self.json_out({"ok": True, "job": job_view(j)})
+                out = {"ok": True, "job": job_view(j)}
+                if note:
+                    out["relay_note"] = note
+                return self.json_out(out)
             if action == "keyframe":
                 j = job_new("keyframe", f"{p['name']} · {shot['title']} · 角色关键帧",
                             pid, {"shot": sid, **body}, est=180, user=uname)
@@ -4828,21 +4997,27 @@ class Handler(BaseHTTPRequestHandler):
                                       "shot": shot if body.get("set_first", True) else None})
             if action == "chain":
                 # 用上一镜末帧接力，保证跨镜连续
-                idx = next(i for i, s in enumerate(p["shots"]) if s["id"] == sid)
-                if idx == 0:
+                prev = prev_shot_of(p, sid)
+                if not prev:
                     return self.err("这是第一镜，前面没有可接力的画面")
-                prev = p["shots"][idx - 1]
-                tk = next((t for t in prev["takes"] if t["id"] == prev.get("active_take")), None) \
-                    or (prev["takes"][-1] if prev["takes"] else None)
-                if not tk:
-                    return self.err("上一镜还没有成片")
-                src = pdir(pid) / tk["file"]
-                info = probe(src)
-                out = pdir(pid) / "frames" / f"{sid}_chain_{tk['id']}.png"
-                ff_frame(src, max(0.0, info["dur"] - 1.0 / FPS), out)
-                shot["first_frame"] = str(out.relative_to(pdir(pid))).replace("\\", "/")
+                prev_name = prev.get("title") or "上一镜"
+                if shot_best_take(prev):
+                    shot["first_frame"] = grab_last_frame(pid, prev, f"{sid}_chain")
+                    clear_relay(shot)
+                    return self.json_out({"ok": True, "shot": shot, "project": psave(p)})
+                # 上一镜还没出片：先把接力意图记下来，生成时再兑现。
+                # 以前这里直接报「上一镜还没有成片」，用户在剧本阶段点一下就卡住了。
+                shot["relay"] = {"from": prev["id"], "at": "last"}
+                shot["first_frame"] = ""      # 旧首帧会让接力失效，清掉
                 psave(p)
-                return self.json_out({"ok": True, "shot": shot, "project": p})
+                live = live_video_job(pid, prev["id"])
+                return self.json_out({
+                    "ok": True, "waiting": True, "shot": shot, "project": p,
+                    "prev": prev_name, "queued": bool(live),
+                    "hint": (f"「{prev_name}」正在排队/生成，出片后本镜自动接它的末帧"
+                             if live else
+                             f"「{prev_name}」还没生成：本镜生成时会顺手把它排上，出片后自动接末帧"),
+                })
 
         if sub == "character":
             if method == "POST" and not rest:

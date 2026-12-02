@@ -153,9 +153,10 @@ button{background:none;border:0;cursor:pointer}
   background-position:calc(100% - 15px) 15px,calc(100% - 10px) 15px;
   background-size:5px 5px,5px 5px;background-repeat:no-repeat}
 .pt-sel:hover{border-color:var(--line2)}
-.pt-fold{height:34px;padding:0 12px;border-radius:10px;border:1px solid var(--line);
+.pt-fold,.pt-btn{height:34px;padding:0 12px;border-radius:10px;border:1px solid var(--line);
   background:var(--panel);color:var(--muted);font-size:12px;white-space:nowrap;transition:.15s}
-.pt-fold:hover{color:var(--txt);border-color:var(--line2)}
+.pt-fold:hover,.pt-btn:hover{color:var(--txt);border-color:var(--line2)}
+.pt-btn.on{color:var(--accent);border-color:var(--accent-dim);background:rgba(255,92,141,.12)}
 
 /* ── 分类分组 ── */
 .pgrp{margin-bottom:20px}
@@ -172,6 +173,28 @@ button{background:none;border:0;cursor:pointer}
   display:grid;place-items:center;opacity:0;transition:.14s}
 .pgrp-head:hover .pgrp-edit{opacity:1}
 .pgrp-edit:hover{background:var(--panel3);color:var(--txt)}
+.pgrp-dis{width:22px;height:22px;flex:none;border-radius:6px;color:var(--dim);font-size:11px;
+  display:grid;place-items:center;opacity:0;transition:.14s}
+.pgrp-head:hover .pgrp-dis{opacity:1}
+.pgrp-dis:hover{background:rgba(180,40,40,.28);color:#fff}
+/* 空分类：拖拽落点，得看得见 */
+.pgrp-empty{margin:2px 0 4px;padding:18px;border:1px dashed var(--line2);border-radius:12px;
+  color:var(--dim);font-size:12px;text-align:center}
+/* 拖拽归类 */
+.proj-card.dragging{opacity:.42}
+.pgrp.dropon{outline:2px dashed var(--accent-dim);outline-offset:4px;border-radius:12px;
+  background:rgba(255,92,141,.05)}
+/* 多选批量移动 */
+.proj-item.picked .proj-card{border-color:var(--accent);box-shadow:inset 0 0 0 1px var(--accent)}
+.pchk{position:absolute;top:8px;left:8px;z-index:3;width:20px;height:20px;border-radius:6px;
+  border:1px solid var(--line2);background:rgba(10,11,13,.75);color:#fff;font-size:12px;
+  display:grid;place-items:center}
+.proj-item.picked .pchk{background:var(--accent);border-color:var(--accent)}
+.proj-batch{position:sticky;bottom:14px;z-index:20;display:flex;align-items:center;gap:8px;
+  margin-top:14px;padding:9px 12px;border-radius:12px;background:var(--panel2);
+  border:1px solid var(--line2);box-shadow:var(--shadow);font-size:12px;color:var(--muted)}
+.proj-batch[hidden]{display:none}
+.proj-batch .pbt-sp{flex:1}
 .pgrp.folded .pgrp-body{display:none}
 /* 组头内联改名 */
 .pgrp-in{height:23px;min-width:120px;max-width:240px;padding:0 8px;border-radius:7px;
@@ -220,6 +243,8 @@ button{background:none;border:0;cursor:pointer}
 .gset-off button i{width:6px;height:6px;border-radius:50%;border:1px solid var(--line2);flex:none}
 .gset-off button em{margin-left:auto;color:var(--dim);font-size:11px;font-style:normal}
 .gset-new{display:flex;gap:6px;padding-top:10px;border-top:1px solid var(--line)}
+.gset.gnew{width:340px}
+.gset.gnew .gset-new{border-top:0;padding-top:0}
 .gset-new input{flex:1;min-width:0;height:31px;padding:0 9px;border-radius:8px;
   border:1px solid var(--line);background:var(--bg2);color:var(--txt);font-size:12.5px;outline:0}
 .gset-new input:focus{border-color:var(--line2)}
@@ -1442,13 +1467,17 @@ body.light .cast-state-add{border-color:rgba(0,0,0,.16);background:rgba(0,0,0,.0
 
 /* ═══ 20261202：画布分类 / 搜索 / 折叠 / 分页 ═══ */
 /* 浅色主题跟着走，否则白底上这些控件还是深色块 */
-body.light .pt-search,body.light .pt-sel,body.light .pt-fold,
+body.light .pt-search,body.light .pt-sel,body.light .pt-fold,body.light .pt-btn,
 body.light .pgrp-pager button{background:#fff;border-color:rgba(0,0,0,.09);color:#3d3d45}
 body.light .pt-search input{color:#1c1c20}
 body.light .pt-clear:hover{background:#f0f0f4;color:#1c1c20}
 body.light .ptag{border-color:rgba(0,0,0,.12);background:#fff;color:#5d5d66}
 body.light .pgrp-n{background:#f0f0f4;color:#5d5d66}
 body.light .pgrp-head:hover{background:rgba(0,0,0,.035)}
+body.light .pgrp-empty{border-color:#d8dbe2;color:#7a7f88}
+body.light .pchk{background:rgba(255,255,255,.92);color:#1c1c20;border-color:#cfd3da}
+body.light .proj-item.picked .pchk{background:var(--accent);color:#fff}
+body.light .proj-batch{background:#fff;border-color:rgba(0,0,0,.1)}
 body.light .gset{background:#fff;border-color:rgba(0,0,0,.1)}
 body.light .gset-list button:hover{background:#f4f4f7}
 body.light .gset-new input{background:#f7f7f9;border-color:rgba(0,0,0,.1);color:#1c1c20}
@@ -1459,9 +1488,10 @@ body.light .gset-layer{background:rgba(240,240,244,.7)}
   .proj-tools{gap:6px;margin:9px 0 12px}
   .pt-search{flex:1 1 100%;max-width:none;height:32px}
   .pt-sel{flex:1 1 0;min-width:0;max-width:none;height:32px;font-size:12px}
-  .pt-fold{height:32px;padding:0 10px;font-size:11.5px}
+  .pt-fold,.pt-btn{height:32px;padding:0 10px;font-size:11.5px}
+  .proj-batch{flex-wrap:wrap;bottom:8px;font-size:11.5px}
   .pgrp-head b{max-width:48%}
-  .pgrp-edit{opacity:1}
+  .pgrp-edit,.pgrp-dis{opacity:1}
   .proj-grid{grid-template-columns:repeat(auto-fill,minmax(154px,1fr));gap:9px}
   .proj-meta{padding:9px 10px 10px;gap:4px}
   .proj-meta b{font-size:12.5px}
