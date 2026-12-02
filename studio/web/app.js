@@ -34,6 +34,11 @@ const S = {
   timer: null,
   counts: {},
   canvas: { pos: null, zoom: 1, panX: 0, panY: 0 },
+  voice: { items: [], presets: {}, engine: null, at: 0 },   // 音色库缓存（配音用）
+  projQ: '',          // 画布搜索词
+  projFilter: '',     // 画布分类筛选（'' = 全部，'__none__' = 未分类）
+  projPage: {},       // 每个分类当前显示第几页（每页 6 张画布）
+  projSig: '',        // 启动页内容指纹，变了才重绘
 };
 
 const STAGES = [
@@ -151,7 +156,7 @@ B. 结构化字段 refs（导入时自动转成上面的写法）：
     {
       "title": "便利店雨夜",
       "scene": "雨夜的便利店门口，一只圆滚滚的橘猫撑着透明小伞，镜头缓缓推近，暖光从自动门里洒出 @角色：小橘猫|姿态：站立| @背景：便利店门口|",
-      "timeline": "[0s-2s] 橘猫抬头看雨；[2s-4s] 自动门滑开，暖光倾泻；[4s-5s] 切到胖鱼笑脸特写",
+      "timeline": "[0s-2s] 橘猫抬头看雨；[2s-4s] 自动门滑开，暖光倾泻；[4s-5s] 切到橘猫笑脸特写",
       "audio": "轻柔钢琴 + 持续雨声环境 + 远处便利店门铃叮咚",
       "duration": 5,
       "refs": [
@@ -162,7 +167,7 @@ B. 结构化字段 refs（导入时自动转成上面的写法）：
     {
       "title": "关东煮出锅",
       "scene": "便利店内，店员夹起一串冒着热气的关东煮，橘猫趴在柜台边踮脚张望",
-      "timeline": "[0s-3s] 筷子夹起萝卜，热气升腾；[3s-5s] 胖鱼眼睛发亮",
+      "timeline": "[0s-3s] 筷子夹起萝卜，热气升腾；[3s-5s] 橘猫眼睛发亮",
       "audio": "咕嘟咕嘟汤沸声 + 木筷碰撞 + 治愈系钢琴",
       "duration": 5
     }
@@ -341,47 +346,406 @@ function openPhoneSheet() {
 
 function closePhoneSheet() { const b = $('#phoneSheet'); if (b) b.hidden = true; }
 
-/* ───────────────────────────── 启动页 ───────────────────────────── */
-function renderBoot() {
-  const projs = (S.state && S.state.projects) || [];
+/* ───────────────────────────── 启动页 ─────────────────────────────
+   画布一多就翻不动，所以这一页按「分类分组 + 组内分页」展示：
+   - 搜索框实时过滤（名字 / 简介 / 分类名）
+   - 分类下拉只留着这一类
+   - 每组可折叠，组内每页 6 张，页码 1 2 3 … 6
+   折叠状态存 localStorage，刷新回来还是你收起来的样子。 */
+const PROJ_PER_PAGE = 6;
+const PROJ_FOLD_KEY = 'h3.projFold';
+const PROJ_NONE = '__none__';        // 未分类的组 key（分类名里不允许出现下划线开头，够用）
+
+function projFoldMap() {
+  try { return JSON.parse(localStorage.getItem(PROJ_FOLD_KEY) || '{}') || {}; }
+  catch (_) { return {}; }
+}
+function saveProjFold(m) {
+  try { localStorage.setItem(PROJ_FOLD_KEY, JSON.stringify(m)); } catch (_) {}
+}
+function projAll() { return (S.state && S.state.projects) || []; }
+
+/* 启动页内容指纹：只有真的变了才重绘（轮询每 2 秒一次，不能无脑 renderBoot） */
+function projSig() {
+  return projAll().map((p) => [p.id, p.name, p.group, p.done, p.takes, p.shots, p.updated].join('~')).join('|');
+}
+
+/* 现有分类（按画布数量从多到少），给下拉和归类面板用 */
+function projGroupNames() {
+  const nums = new Map();
+  projAll().forEach((p) => {
+    const g = (p.group || '').trim();
+    if (g) nums.set(g, (nums.get(g) || 0) + 1);
+  });
+  return [...nums.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0], 'zh'));
+}
+
+function projMatch(p) {
+  const q = (S.projQ || '').trim().toLowerCase();
+  const f = S.projFilter || '';
+  if (f === PROJ_NONE) {
+    if ((p.group || '').trim()) return false;
+  } else if (f && (p.group || '').trim() !== f) return false;
+  if (!q) return true;
+  return `${p.name || ''} ${p.logline || ''} ${p.group || ''}`.toLowerCase().includes(q);
+}
+
+/* 分好组：组内按更新时间倒序，组间也按最近活动的排，未分类永远垫底 */
+function projGrouped(list) {
+  const m = new Map();
+  list.forEach((p) => {
+    const k = (p.group || '').trim();
+    if (!m.has(k)) m.set(k, []);
+    m.get(k).push(p);
+  });
+  const gs = [...m.entries()].map(([name, items]) => {
+    items.sort((a, b) => String(b.updated || '').localeCompare(String(a.updated || '')));
+    return { name, items, at: items[0].updated || '' };
+  });
+  return gs.sort((a, b) => {
+    if (!a.name) return 1;
+    if (!b.name) return -1;
+    return String(b.at).localeCompare(String(a.at));
+  });
+}
+
+/* 1 2 3 … 5 6：两头留锚点，中间跟着当前页走 */
+function pageNums(cur, total) {
+  if (total <= 7) return Array.from({ length: total }, (_, i) => i + 1);
+  const out = [1];
+  const lo = Math.max(2, cur - 1);
+  const hi = Math.min(total - 1, cur + 1);
+  if (lo > 2) out.push('…');
+  for (let i = lo; i <= hi; i += 1) out.push(i);
+  if (hi < total - 1) out.push('…');
+  out.push(total);
+  return out;
+}
+
+function projCardHtml(p) {
+  const g = (p.group || '').trim();
+  return `<div class="proj-item">
+    <div class="proj-card" data-pid="${p.id}" role="button" tabindex="0">
+      <div class="proj-cover">
+        ${p.cover ? `<img src="${poster(p.cover)}" alt="" loading="lazy">`
+          : `<span>${esc(p.aspect || '9:16')} · 待生成</span>`}
+      </div>
+      <div class="proj-meta">
+        <b>${esc(p.name)}</b>
+        <small>${p.done}/${p.shots} 镜就绪 · ${p.takes} 条 take · ${esc((p.updated || '').slice(5, 16))}</small>
+        <div class="bar-mini"><i style="width:${p.shots ? Math.round(p.done / p.shots * 100) : 0}%"></i></div>
+        <div class="proj-tags">
+          <button class="ptag${g ? '' : ' none'}" data-gset="${p.id}"
+            title="${g ? '点击换分类' : '点击给这张画布分类'}">${esc(g || '分类')}</button>
+        </div>
+      </div>
+    </div>
+    <button class="proj-del" data-del="${p.id}" title="删除这张画布">×</button>
+  </div>`;
+}
+
+function renderProjTools() {
+  const sel = $('#projGroupSel');
+  if (!sel) return;
+  const all = projAll();
+  const gs = projGroupNames();
+  const noneN = all.filter((p) => !(p.group || '').trim()).length;
+  // 当前筛的组没了（改名/删空）就退回全部，否则下拉会显示成空白
+  if (S.projFilter && S.projFilter !== PROJ_NONE && !gs.some(([g]) => g === S.projFilter)) S.projFilter = '';
+  const opts = [`<option value="">全部分类（${all.length}）</option>`]
+    .concat(gs.map(([g, n]) => `<option value="${esc(g)}">${esc(g)}（${n}）</option>`));
+  if (noneN) opts.push(`<option value="${PROJ_NONE}">未分类（${noneN}）</option>`);
+  sel.innerHTML = opts.join('');
+  sel.value = S.projFilter || '';
+  const q = $('#projQ');
+  if (q && q.value !== (S.projQ || '')) q.value = S.projQ || '';
+  const clr = $('#projQClear');
+  if (clr) clr.hidden = !(S.projQ || '');
+}
+
+function renderProjList() {
   const box = $('#projList');
-  if (!projs.length) {
-    box.innerHTML = '<div class="empty">还没有画布。点「新建画布」，从一句话开始。</div>';
-  } else {
-    box.innerHTML = projs.map((p) => `
-      <div class="proj-item">
-        <button class="proj-card" data-pid="${p.id}">
-          <div class="proj-cover">
-            ${p.cover ? `<img src="${poster(p.cover)}" alt="" loading="lazy">`
-              : `<span>${esc(p.aspect || '9:16')} · 待生成</span>`}
-          </div>
-          <div class="proj-meta">
-            <b>${esc(p.name)}</b>
-            <small>${p.done}/${p.shots} 镜就绪 · ${p.takes} 条 take · ${esc((p.updated || '').slice(5, 16))}</small>
-            <div class="bar-mini"><i style="width:${p.shots ? Math.round(p.done / p.shots * 100) : 0}%"></i></div>
-          </div>
-        </button>
-        <button class="proj-del" data-del="${p.id}" title="删除这张画布">×</button>
-      </div>`).join('');
-    $$('.proj-card', box).forEach((el) => el.addEventListener('click', () => openProject(el.dataset.pid)));
-    $$('.proj-del', box).forEach((el) => el.addEventListener('click', async (ev) => {
-      ev.stopPropagation();
-      const p = projs.find((x) => x.id === el.dataset.del);
-      if (!p) return;
-      if (!confirm(`永久删除画布「${p.name}」？\n工程目录、take、成片都会被删掉，无法恢复。`)) return;
-      try {
-        await api('/api/project/' + p.id, { method: 'DELETE' });
-        await refreshState();
-        renderBoot();
-        toast('画布已删除');
-      } catch (e) { toast('删除失败：' + e.message, true); }
-    }));
+  if (!box) return;
+  const all = projAll();
+  const list = all.filter(projMatch);
+  const filtering = !!(S.projQ || S.projFilter);
+  const hint = $('#recentHint');
+  if (hint) {
+    hint.textContent = filtering
+      ? `筛出 ${list.length} / ${all.length} 张`
+      : (all.length ? `${all.length} 张画布 · ${projGrouped(all).length} 个分组` : '');
   }
+  if (!all.length) {
+    box.innerHTML = '<div class="empty">还没有画布。点「新建画布」，从一句话开始。</div>';
+    const fa0 = $('#projFoldAll'); if (fa0) fa0.hidden = true;
+    return;
+  }
+  if (!list.length) {
+    box.innerHTML = '<div class="empty">没有匹配的画布。换个关键词，或者把分类切回「全部分类」。</div>';
+    return;
+  }
+
+  const fold = projFoldMap();
+  const gs = projGrouped(list);
+  // 画布不多的时候别自作聪明折叠（3 个组各 2 张还全收起来就太烦了），
+  // 只有超过两屏（12 张）才默认把「非最近活跃」的组收起来。
+  const dense = all.length > 12;
+  let anyOpen = false;
+  box.innerHTML = gs.map((g, gi) => {
+    const key = g.name || PROJ_NONE;
+    const pages = Math.max(1, Math.ceil(g.items.length / PROJ_PER_PAGE));
+    let pg = parseInt(S.projPage[key] || 1, 10);
+    if (!(pg >= 1)) pg = 1;
+    if (pg > pages) pg = pages;
+    S.projPage[key] = pg;
+    // 搜/筛的时候一律展开：把搜出来的结果折叠起来等于搜了个寂寞
+    const folded = !filtering && (key in fold ? !!fold[key] : (dense && gi > 0));
+    if (!folded) anyOpen = true;
+    const slice = g.items.slice((pg - 1) * PROJ_PER_PAGE, pg * PROJ_PER_PAGE);
+    return `<section class="pgrp${folded ? ' folded' : ''}" data-g="${esc(key)}">
+      <header class="pgrp-head"${filtering ? ' data-static="1"' : ` data-gfold="${esc(key)}"`}>
+        <span class="pgrp-caret">▾</span>
+        <b>${esc(g.name || '未分类')}</b>
+        <span class="pgrp-n">${g.items.length}</span>
+        ${pages > 1 ? `<span class="pgrp-page">第 ${pg}/${pages} 页</span>` : ''}
+        ${g.name ? `<button class="pgrp-edit" data-gedit="${esc(g.name)}" title="重命名 / 合并这个分类">✎</button>` : ''}
+      </header>
+      <div class="pgrp-body">
+        <div class="proj-grid">${slice.map(projCardHtml).join('')}</div>
+        ${pages > 1 ? `<div class="pgrp-pager">${pageNums(pg, pages).map((n) => (n === '…'
+          ? '<span>…</span>'
+          : `<button data-gpage="${esc(key)}" data-p="${n}" class="${n === pg ? 'on' : ''}">${n}</button>`)).join('')}</div>` : ''}
+      </div>
+    </section>`;
+  }).join('');
+
+  const fa = $('#projFoldAll');
+  if (fa) { fa.hidden = false; fa.textContent = anyOpen ? '全部折叠' : '全部展开'; }
+}
+
+function renderBoot() {
+  renderProjTools();
+  renderProjList();
   const foot = $('#lanFoot');
   foot.textContent = ((S.state && S.state.lan) || [])[0] || '—';
   foot.style.cursor = 'pointer';
   foot.onclick = openPhoneSheet;
-  $('#recentHint').textContent = projs.length ? `${projs.length} 张画布` : '';
+  S.projSig = projSig();
+}
+
+/* 列表用事件委托：#projList 每次重绘只换 innerHTML，容器本身不动，绑一次就够 */
+function bindProjList() {
+  const box = $('#projList');
+  if (!box || box.dataset.bound) return;
+  box.dataset.bound = '1';
+  box.addEventListener('click', (ev) => {
+    const del = ev.target.closest('[data-del]');
+    if (del) { ev.stopPropagation(); delProj(del.dataset.del); return; }
+    const gset = ev.target.closest('[data-gset]');
+    if (gset) { ev.stopPropagation(); openGroupSheet(gset.dataset.gset); return; }
+    const edit = ev.target.closest('[data-gedit]');
+    if (edit) { ev.stopPropagation(); startGroupRename(edit.closest('.pgrp')); return; }
+    const pg = ev.target.closest('[data-gpage]');
+    if (pg) { S.projPage[pg.dataset.gpage] = +pg.dataset.p; renderProjList(); return; }
+    const head = ev.target.closest('[data-gfold]');
+    if (head) {
+      const key = head.dataset.gfold;
+      const sec = head.closest('.pgrp');
+      const fold = projFoldMap();
+      fold[key] = sec.classList.contains('folded') ? 0 : 1;
+      saveProjFold(fold);
+      renderProjList();
+      return;
+    }
+    const card = ev.target.closest('.proj-card');
+    if (card) openProject(card.dataset.pid);
+  });
+  box.addEventListener('keydown', (ev) => {
+    const card = ev.target.closest('.proj-card');
+    if (card && (ev.key === 'Enter' || ev.key === ' ')) { ev.preventDefault(); openProject(card.dataset.pid); }
+  });
+}
+
+/* 工具条绑定：#projQ 等是静态节点，只绑一次；列表内容由 renderProjList 重绘 */
+function bindProjTools() {
+  const q = $('#projQ');
+  if (!q || q.dataset.bound) return;
+  q.dataset.bound = '1';
+  let timer = 0;
+  const emit = () => {
+    S.projQ = q.value;
+    S.projPage = {};                 // 换了关键词就回第一页，别停在第 5 页看空结果
+    const c = $('#projQClear'); if (c) c.hidden = !q.value;
+    renderProjList();
+  };
+  q.addEventListener('input', () => { clearTimeout(timer); timer = setTimeout(emit, 140); });
+  q.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape') return;
+    q.value = ''; S.projQ = ''; S.projPage = {};
+    const c = $('#projQClear'); if (c) c.hidden = true;
+    renderProjList();
+  });
+  $('#projQClear')?.addEventListener('click', () => {
+    q.value = ''; S.projQ = ''; S.projPage = {};
+    const c = $('#projQClear'); if (c) c.hidden = true;
+    renderProjList(); q.focus();
+  });
+  $('#projGroupSel')?.addEventListener('change', (e) => {
+    S.projFilter = e.target.value;
+    S.projPage = {};
+    renderProjList();
+  });
+  $('#projFoldAll')?.addEventListener('click', toggleFoldAll);
+  bindProjList();
+
+  const layer = $('#gsetLayer');
+  layer?.addEventListener('click', (e) => {
+    if (e.target.id === 'gsetLayer') { closeGroupSheet(); return; }
+    const bk = e.target.closest('[data-gpick]');
+    if (bk && gsetPid) setProjGroup(gsetPid, bk.dataset.gpick);
+  });
+  $('#gsetClose')?.addEventListener('click', closeGroupSheet);
+  const addNew = () => {
+    const v = ($('#gsetNew').value || '').trim().slice(0, 24);
+    if (!v) { toast('先写个分类名', true); return; }
+    if (gsetPid) setProjGroup(gsetPid, v);
+  };
+  $('#gsetAdd')?.addEventListener('click', addNew);
+  $('#gsetNew')?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') { e.preventDefault(); addNew(); }
+  });
+  document.addEventListener('keydown', (e) => {
+    const l = $('#gsetLayer');
+    if (e.key === 'Escape' && l && !l.hidden) closeGroupSheet();
+  });
+}
+
+async function delProj(pid) {
+  const p = projAll().find((x) => x.id === pid);
+  if (!p) return;
+  if (!confirm(`永久删除画布「${p.name}」？\n工程目录、take、成片都会被删掉，无法恢复。`)) return;
+  try {
+    await api('/api/project/' + pid, { method: 'DELETE' });
+    await refreshState();
+    renderBoot();
+    toast('画布已删除');
+  } catch (e) { toast('删除失败：' + e.message, true); }
+}
+
+/* ── 归类浮层 ── */
+let gsetPid = null;
+
+function openGroupSheet(pid) {
+  const p = projAll().find((x) => x.id === pid);
+  if (!p) return;
+  gsetPid = pid;
+  const cur = (p.group || '').trim();
+  $('#gsetName').textContent = p.name || '画布';
+  $('#gsetNew').value = '';
+  const gs = projGroupNames();
+  const rows = gs.map(([g, n]) =>
+    `<button data-gpick="${esc(g)}" class="${g === cur ? 'on' : ''}"><i></i>${esc(g)}<em>${n}</em></button>`);
+  if (!gs.length) {
+    rows.push('<div class="dim" style="font-size:12px;padding:7px 9px">还没有分类，在下面输入一个名字就行。</div>');
+  }
+  $('#gsetList').innerHTML = rows.join('');
+  // 「移出分类」不跟着列表滚：列表长了它会被挤出可视区，用户找不到怎么取消分类
+  $('#gsetOff').innerHTML = cur
+    ? '<button data-gpick=""><i></i>移出分类<em>未分类</em></button>' : '';
+  $('#gsetLayer').hidden = false;
+  setTimeout(() => $('#gsetNew').focus(), 30);
+}
+
+function closeGroupSheet() {
+  const l = $('#gsetLayer');
+  if (l) l.hidden = true;
+  gsetPid = null;
+}
+
+async function setProjGroup(pid, g) {
+  try {
+    const r = await api('/api/project/' + pid, { method: 'PATCH', body: { group: g } });
+    const p = projAll().find((x) => x.id === pid);
+    if (p) p.group = (r.project || {}).group || '';
+    closeGroupSheet();
+    renderProjTools();
+    renderProjList();
+    toast(g ? `已归到「${g}」` : '已移出分类');
+  } catch (e) { toast('设置失败：' + e.message, true); }
+}
+
+/* 改名用组头内联输入框，不要 prompt：系统弹窗在网页里又丑又不能撤销 */
+function startGroupRename(sec) {
+  if (!sec || sec.querySelector('.pgrp-in')) return;
+  const head = sec.querySelector('.pgrp-head');
+  const from = head?.dataset.gfold || '';
+  const b = head?.querySelector('b');
+  if (!from || !b) return;
+  const inp = document.createElement('input');
+  inp.className = 'pgrp-in';
+  inp.value = from;
+  inp.maxLength = 24;
+  inp.spellcheck = false;
+  b.replaceWith(inp);
+  inp.focus();
+  inp.select();
+  let done = false;
+  const finish = (ok) => {
+    if (done) return;
+    done = true;
+    const to = inp.value.trim().slice(0, 24);
+    if (!ok || to === from) { renderProjList(); return; }
+    renameGroup(from, to);
+  };
+  inp.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') { e.preventDefault(); finish(true); }
+    else if (e.key === 'Escape') { e.preventDefault(); finish(false); }
+  });
+  inp.addEventListener('blur', () => finish(true));
+}
+
+async function renameGroup(from, dst) {
+  if (!dst) { toast('分类名不能为空；想把它们移出分类，点卡片上的标签选「移出分类」', true); renderProjList(); return; }
+  // 乐观更新：先本地改完立刻重绘，再后台写服务端。
+  // 不走「等 /api/state 回来再画」——ComfyUI 离线时 /api/state 要等几秒超时，
+  // 改个名字让用户盯 8 秒空白太难受了。
+  const hit = projAll().filter((p) => (p.group || '') === from);
+  hit.forEach((p) => { p.group = dst; });
+  if (S.projFilter === from) S.projFilter = dst;
+  const fold = projFoldMap();
+  if (from in fold) {
+    fold[dst] = fold[from];
+    delete fold[from];
+    saveProjFold(fold);
+  }
+  renderProjTools();
+  renderProjList();
+  try {
+    const r = await api('/api/projgroups', { method: 'POST', body: { from, to: dst } });
+    toast(r.changed ? `已改名，${r.changed} 张画布跟着走` : '分类已更新');
+    refreshState().then(() => { renderProjTools(); renderProjList(); }).catch(() => {});
+  } catch (e) {
+    hit.forEach((p) => { p.group = from; });
+    if (S.projFilter === dst) S.projFilter = from;
+    renderProjTools();
+    renderProjList();
+    toast('改名失败：' + e.message, true);
+  }
+}
+
+function toggleFoldAll() {
+  const all = projAll();
+  const gs = projGrouped(all.filter(projMatch));
+  const dense = all.length > 12;
+  const fold = projFoldMap();
+  const anyOpen = gs.some((g, i) => {
+    const k = g.name || PROJ_NONE;
+    return !(k in fold ? !!fold[k] : (dense && i > 0));
+  });
+  gs.forEach((g, i) => { fold[g.name || PROJ_NONE] = anyOpen ? 1 : 0; });
+  saveProjFold(fold);
+  renderProjList();
+  toast(anyOpen ? '已全部折叠' : '已全部展开');
 }
 
 /* ───────────────────────────── 打开项目 ───────────────────────────── */
@@ -416,13 +780,15 @@ async function openProject(id, stage) {
 }
 
 async function createProject(afterStage) {
-  const name = prompt('给这张画布起个名字', '未命名画布');
+  // 正在看某个分类时新建，默认就落在这个分类里——多数情况是在给同一个系列加下一集
+  const g = (S.projFilter && S.projFilter !== PROJ_NONE) ? S.projFilter : '';
+  const name = prompt(g ? `给这张画布起个名字（会归到「${g}」）` : '给这张画布起个名字', '未命名画布');
   if (name === null) return;
   try {
-    const r = await api('/api/project', { method: 'POST', body: { name: name || '未命名画布' } });
+    const r = await api('/api/project', { method: 'POST', body: { name: name || '未命名画布', group: g } });
     await refreshState();
     await openProject(r.project.id, afterStage || 'script');
-    toast('画布已建好，先写一句主题吧');
+    toast(g ? `画布已建好，归到「${g}」` : '画布已建好，先写一句主题吧');
   } catch (e) { toast('创建失败：' + e.message, true); }
 }
 
@@ -1045,6 +1411,227 @@ function refreshRefBlocks(el) {
   box.innerHTML = refBlocksHtml(txt);
 }
 
+/* ────────────── 配音（IndexTTS 克隆音色）：分镜里直接出人声 ──────────────
+   一镜可以有多句（两个人对白时各用各的音色）。每句都跟着镜头走：
+   - text   台词
+   - voice  音色 id（音色 = 一段真人参考音频，换它就是换嗓子）
+   - emo    情绪预设（音色与情绪解耦：同一把嗓子能讥讽、能发狠）
+   - offset 这句在本镜里从第几秒开始说
+   - fit    是否按可用时长自动伸缩语速（duration_factor），让配音刚好填满
+   点「配音」调本机 IndexTTS 合成，音频直接落进工程目录，成片阶段混音用。 */
+const EMO_LIST = ['平静', '得意', '讥讽', '发狠', '慌张', '委屈', '震惊', '兴奋', '温柔', '疲惫'];
+
+function voiceLines(shot) {
+  const v = (shot && shot.voice) || {};
+  if (Array.isArray(v.lines)) return v.lines;
+  if (v.text || v.file) return [v];     // 老数据单句平铺，读的时候当第一句
+  return [];
+}
+
+function voiceLabel(v) {
+  return v.gender ? `${v.name}（${v.gender}）` : v.name;
+}
+
+function voiceFieldHtml(sid, s, bare = false) {
+  const V = S.voice || { items: [], presets: {} };
+  const pid = S.project ? S.project.id : '';
+  const lines = voiceLines(s);
+  const eng = V.engine || {};
+  const ready = eng.alive && eng.loaded;
+  const tip = ready ? `音色 ${V.items.length} 个` : (eng.alive ? '引擎已起，模型待加载' : '引擎未启动');
+  const optHtml = (cur) => (V.items.length
+    ? V.items.map((it) => `<option value="${esc(it.id)}"${it.id === cur ? ' selected' : ''}>${esc(voiceLabel(it))}</option>`).join('')
+    : '<option value="">（音色库还没加载）</option>');
+  const rows = lines.map((ln, i) => {
+    const emo = ln.emo || '平静';
+    const emoOpts = EMO_LIST.map((n) => `<option value="${n}"${n === emo ? ' selected' : ''}>${n}</option>`).join('');
+    return `
+    <div class="vline" data-vline="${i}">
+      <div class="vrow vhead">
+        <span class="vno">第${i + 1}句</span>
+        <input class="input" data-vf="offset" type="number" step="0.1" min="0"
+          value="${Number(ln.offset || 0)}" style="width:70px" title="从本镜第几秒开始说">
+        <label class="vchk" title="按可用时长自动伸缩语速，刚好填满这一镜">
+          <input type="checkbox" data-vf="fit"${ln.fitted === false ? '' : ' checked'}>贴镜头</label>
+        <span style="flex:1"></span>
+        <button class="btn sm danger" data-act="voiceline_del" data-sid="${sid}" data-line="${i}">删句</button>
+      </div>
+      <textarea class="textarea" data-vf="text" rows="2" placeholder="这一句的台词">${esc(ln.text || '')}</textarea>
+      <div class="vrow">
+        <select class="input" data-vf="voice" title="音色">${optHtml(ln.voice || '')}</select>
+        <select class="input" data-vf="emo" title="情绪">${emoOpts}</select>
+        <button class="btn sm primary" data-act="voicegen" data-sid="${sid}" data-line="${i}">配音</button>
+      </div>
+      ${ln.file ? `<div class="vprev"><audio controls preload="metadata"
+        src="/media/${pid}/${esc(ln.file)}?t=${encodeURIComponent(ln.at || '')}"></audio>
+        <span class="hint">${ln.dur ? ln.dur.toFixed(2) + 's' : ''}${s.duration ? ' / 镜头 ' + fmt(s.duration) : ''}</span></div>` : ''}
+    </div>`;
+  }).join('');
+  return `
+  <div class="field voice-field${bare ? ' bare' : ''}" data-vsid="${sid}">
+    ${bare ? '' : `<label class="lbl">配音 <span class="hint">${esc(tip)} · 几秒音频就能克隆一把嗓子</span></label>`}
+    ${rows || '<div class="hint" style="margin:2px 0 6px">这一镜还没配音</div>'}
+    <div class="vrow">
+      <button class="btn sm ghost" data-act="voiceline_add" data-sid="${sid}">+ 加一句</button>
+      <button class="btn sm ghost" data-act="voicebank" data-sid="${sid}">音色库 / 克隆</button>
+    </div>
+  </div>`;
+}
+
+async function loadVoices(force = false) {
+  if (!force && S.voice.at && Date.now() - S.voice.at < 60000) return S.voice;
+  try {
+    const r = await api('/api/voice');
+    S.voice = { items: r.voices || [], presets: r.presets || {}, engine: r.engine || {},
+                emoRefs: r.emo_refs || [], order: r.order || [], at: Date.now() };
+  } catch (e) {
+    S.voice = { items: [], presets: {}, engine: { error: e.message }, at: Date.now() };
+  }
+  return S.voice;
+}
+
+function setVoiceLine(sid, i, key, val) {
+  const shot = (S.project?.shots || []).find((x) => x.id === sid);
+  if (!shot) return;
+  const lines = voiceLines(shot).slice();
+  while (lines.length <= i) lines.push({});
+  const ln = { ...lines[i] };
+  if (key === 'fit') ln.fitted = !!val;
+  else if (key === 'offset') ln.offset = Math.max(0, Number(val) || 0);
+  else ln[key] = val;
+  lines[i] = ln;
+  shot.voice = { lines };
+  patchShot(sid, { voice: { lines } });
+}
+
+function addVoiceLine(sid) {
+  const shot = (S.project?.shots || []).find((x) => x.id === sid);
+  if (!shot) return;
+  const lines = voiceLines(shot).slice();
+  const prev = lines[lines.length - 1] || {};
+  lines.push({ text: '', voice: prev.voice || (S.voice.items[0] || {}).id || '',
+               emo: '平静', offset: 0, emo_alpha: 0.8 });
+  shot.voice = { lines };
+  patchShot(sid, { voice: { lines } }, true);
+  renderWork();
+}
+
+async function delVoiceLine(sid, i) {
+  try {
+    await api('/api/voice/voicerm', { method: 'POST', body: { pid: S.project.id, sid, line: i } });
+    await openProject(S.project.id, S.stage, true);
+    toast('已删除这一句');
+  } catch (e) { toast('删除失败：' + e.message, true); }
+}
+
+async function genVoice(sid, i, btn) {
+  const shot = (S.project?.shots || []).find((x) => x.id === sid);
+  const ln = voiceLines(shot)[i] || {};
+  const text = (ln.text || '').trim();
+  if (!text) return toast('先写台词', true);
+  if (!ln.voice) return toast('先选一个音色（点「音色库」可以克隆新的）', true);
+  const old = btn ? btn.textContent : '';
+  if (btn) { btn.disabled = true; btn.textContent = '合成中…'; }
+  // 可用时长 = 镜头时长 - 起始偏移 - 收尾留白
+  const avail = Math.max(0.6, Number(shot.duration || 0) - Number(ln.offset || 0) - 0.25);
+  toast('配音合成中，第一次要等模型加载…');
+  try {
+    const r = await api('/api/voice/tts', {
+      method: 'POST',
+      body: { pid: S.project.id, sid, line: i, text, voice: ln.voice,
+              emo: ln.emo || '平静', emo_alpha: ln.emo_alpha ?? 0.8,
+              fit: ln.fitted !== false, offset: Number(ln.offset || 0),
+              target: Number(ln.fitted === false ? 0 : avail) },
+    });
+    await openProject(S.project.id, S.stage, true);
+    loadVoices(true);
+    const over = r.over == null ? '' : `（比可用时长${r.over > 0 ? '长' : '短'} ${Math.abs(r.over).toFixed(2)}s）`;
+    toast(`配音完成 ${r.line.dur.toFixed(2)}s ${over}`);
+  } catch (e) {
+    toast('配音失败：' + e.message, true);
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = old || '配音'; }
+  }
+}
+
+/* 音色库浮层：试听 / 选为当前句 / 上传几句话克隆新音色 / 启引擎 */
+async function voiceBankModal(sid, line = 0) {
+  await loadVoices(true);
+  const V = S.voice;
+  const eng = V.engine || {};
+  const shot = (S.project?.shots || []).find((x) => x.id === sid);
+  const cur = (voiceLines(shot)[line] || {}).voice || '';
+  const rows = (V.items || []).map((it) => `
+    <div class="vb-row" data-vid="${esc(it.id)}">
+      <div class="vb-name"><b>${esc(it.name)}</b>
+        <span class="hint">${esc(it.gender || '')} · ${esc(it.tag || '')} · ${(it.sec || 0).toFixed(1)}s</span>
+        <div class="hint" style="margin-top:2px">${esc(it.desc || '')}</div></div>
+      <audio controls preload="none" src="${esc(it.url)}"></audio>
+      <button class="btn sm ${it.id === cur ? 'primary' : 'ghost'}" data-act="voicepick"
+        data-sid="${sid}" data-line="${line}" data-vid="${esc(it.id)}">${it.id === cur ? '当前' : '用这个'}</button>
+    </div>`).join('') || '<div class="hint">音色库是空的，先上传几秒音频克隆一个。</div>';
+  const engLine = eng.loaded ? '<span class="chip ok">引擎就绪</span>'
+    : (eng.alive ? '<span class="chip">引擎已起 · 模型待加载</span>' : '<span class="chip">引擎未启动</span>');
+  openModal('配音音色库', `
+    <p class="hint">音色 = 一段真人参考音频，换音色就是换嗓子，不用训练。情绪和音色是解耦的：同一把嗓子可以说讥讽、也可以发狠。带「情绪参考」的可以额外叠情绪样本。</p>
+    <div class="row" style="gap:8px;align-items:center;margin:8px 0">
+      ${engLine}<span class="hint">${esc(eng.error || eng.model_dir || '')}</span>
+      <span style="flex:1"></span>
+      <button class="btn sm ghost" data-act="voiceboot">启动引擎</button>
+      <label class="btn sm primary" style="cursor:pointer">
+        克隆新音色<input type="file" id="voiceCloneInput" accept="audio/*" hidden>
+      </label>
+    </div>
+    <div class="vb-list">${rows}</div>
+    <p class="hint" style="margin-top:10px">克隆建议：3–10 秒、一个人说话、无背景音乐、无回声；说完就停，别拖长尾音。</p>
+    <div class="row" style="margin-top:8px;justify-content:flex-end">
+      <button class="btn ghost" data-act="genclose">关闭</button>
+    </div>`);
+  $('#genModal').querySelector('#voiceCloneInput')?.addEventListener('change', async (e) => {
+    const f = e.target.files && e.target.files[0];
+    if (f) await cloneVoice(f, sid, line);
+  });
+}
+
+async function cloneVoice(file, sid, line = 0) {
+  if (file.size > 25 * 1024 * 1024) return toast('音频太大了（<25MB）', true);
+  const name = prompt('给这把嗓子起个名（比如「达哥·低沉男声」）：',
+                      file.name.replace(/\.[^.]+$/, ''));
+  if (!name) return;
+  toast('注册音色中…');
+  try {
+    const b64 = await blobToB64(file);
+    await api('/api/voice/register', { method: 'POST', body: { name, wav_b64: b64, tag: '自定义' } });
+    await loadVoices(true);
+    toast(`已加入音色库：${name}`);
+    voiceBankModal(sid, line);
+  } catch (e) { toast('注册失败：' + e.message, true); }
+}
+
+function blobToB64(file) {
+  return new Promise((res, rej) => {
+    const fr = new FileReader();
+    fr.onload = () => res(String(fr.result).split(',')[1] || '');
+    fr.onerror = () => rej(new Error('读文件失败'));
+    fr.readAsDataURL(file);
+  });
+}
+
+async function startVoiceEngine(btn) {
+  if (btn) { btn.disabled = true; btn.textContent = '启动中…'; }
+  toast('正在启动配音引擎并加载模型，首次约 1–2 分钟…');
+  try {
+    await api('/api/voice/start', { method: 'POST', body: {} });
+    await loadVoices(true);
+    toast('配音引擎就绪');
+  } catch (e) {
+    toast('启动失败：' + e.message, true);
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = '启动引擎'; }
+    renderWork();
+  }
+}
+
 function shotEditor(s, i) {
   const refText = [s.scene, s.timeline, s.prompt].filter(Boolean).join('\n');
   return `
@@ -1058,11 +1645,12 @@ function shotEditor(s, i) {
     </div>
     <div class="shot-body">
       <div class="field"><label class="lbl">画面 <span class="hint">主体 / 动作 / 镜头运动 / 光位</span></label>
-        <textarea class="textarea" data-f="scene" rows="4" placeholder="雨夜的便利店门口，一只圆滚滚的胖鱼撑着透明小伞，镜头缓缓推近…">${esc(s.scene)}</textarea></div>
+        <textarea class="textarea" data-f="scene" rows="4" placeholder="雨夜的便利店门口，一只圆滚滚的橘猫撑着透明小伞，镜头缓缓推近…">${esc(s.scene)}</textarea></div>
       <div class="field"><label class="lbl">时间线 <span class="hint">0-2s…</span></label>
         <textarea class="textarea" data-f="timeline" rows="4" placeholder="0s-2s 鱼抬头看雨；2s-4s 门自动打开，暖光洒出；4s-5s 硬切到特写">${esc(s.timeline)}</textarea></div>
       <div class="field"><label class="lbl">音轨 <span class="hint">乐器 / 环境 / 对白</span></label>
         <textarea class="textarea" data-f="audio" rows="4" placeholder="轻柔钢琴 + 雨声环境 + 远处便利店门铃叮咚">${esc(s.audio)}</textarea></div>
+      ${voiceFieldHtml(s.id, s)}
     </div>
     <div class="ref-blocks">${refBlocksHtml(refText)}</div>
     <div class="shot-foot">
@@ -1278,6 +1866,8 @@ function castCard(c) {
 function renderBoard() {
   const shots = S.project.shots || [];
   const none = shots.filter((s) => !s.takes.length).length;
+  // 配音下拉要有音色可选：第一次进分镜时拉一次音色库，回来再重绘一遍
+  if (!S.voice.at) loadVoices().then((v) => { if (v.items.length) renderWork(); });
   return `
   <div class="stage-head">
     <div><h1>拆分分镜</h1>
@@ -1648,7 +2238,9 @@ function renderFinal() {
       ${takes.length > 1
         ? `<select class="pick-sel" data-fp="${s.id}" title="这一版成片用哪条">${takes.map((x, k) =>
             `<option value="${x.id}" ${x.id === picks[s.id] ? 'selected' : ''}>v${k + 1}${x.id === s.active_take ? '（采用）' : ''} · ${fmt(x.dur)}</option>`).join('')}</select>`
-        : (t ? `<span class="chip ok">v${no}</span>` : '')}
+        : `<span class="chip" title="这一镜只生成过一条，没有别的版本可选">仅 v1</span>`}
+      <button class="btn sm ghost" data-act="finalregen" data-sid="${s.id}"
+        title="${takes.length > 1 ? '再生成一条，多一个版本可选' : '这个镜头只有一条素材，再生成一条就能在这里挑版本'}">${takes.length > 1 ? '再跑一版' : '＋ 跑一版'}</button>
     </div>`;
   }).join('');
 
@@ -1682,6 +2274,7 @@ function renderFinal() {
     <h3>这一版用哪几条 <span class="tag">${picked.length}/${shots.length}</span>
       <span class="hint" style="font-weight:400">共 ${fmt(total)}${dirty ? ' · 已改动' : ''}</span></h3>
     ${shots.length ? `<div class="picks">${pickRows}</div>` : '<div class="empty">还没有镜头。</div>'}
+    ${shots.some((s) => (s.takes || []).length < 2) ? '<p class="hint" style="margin:8px 0 0">显示「仅 v1」的镜头只生成过一条素材，行尾点「跑一版」再生成一条，这里就会出现版本下拉框。</p>' : ''}
     ${dirty ? '<p class="hint" style="margin:8px 0 0">下拉只决定这一版成片用哪条，不会改分镜的「采用」。想让产线以后都用它，去修片页点「采用」。</p>' : ''}
   </div>
 
@@ -1745,6 +2338,11 @@ function renderInspector() {
   </div>
 
   <div class="insp-sec">
+    <h4>配音 <span class="hint">IndexTTS · 克隆音色 / 情绪 / 贴镜头</span></h4>
+    ${voiceFieldHtml(shot.id, shot, true)}
+  </div>
+
+  <div class="insp-sec">
     <h4>快捷动作</h4>
     <div class="row">
       <button class="btn sm primary" data-act="gen">生成此镜</button>
@@ -1767,6 +2365,7 @@ function renderInspector() {
 
   ${shot.note ? `<div class="insp-sec"><h4>最近一次修改</h4><div class="dim" style="font-size:11.5px">${esc(shot.note)}</div></div>` : ''}
   `;
+  bindFields(box);   // 检查器是整块重写的，配音控件每次都要重新绑定
 }
 
 /* 给一个容器内的 [data-f] 绑定自动保存（可重复调用，不会重复绑定）。
@@ -1794,6 +2393,20 @@ function bindFields(root) {
         if (host) patchShot(host.dataset.sid, { final_prompt: el.value }, true);
       });
     }
+  });
+  // 配音区：台词 / 音色 / 情绪 / 贴镜头，改动立刻进 shot.voice
+  $$('[data-vf]', root).forEach((el) => {
+    if (el.dataset.vfBound) return;
+    el.dataset.vfBound = '1';
+    const ev = el.tagName === 'SELECT' || el.type === 'checkbox' ? 'change' : 'input';
+    el.addEventListener(ev, () => {
+      const host = el.closest('[data-vsid]');
+      if (!host) return;
+      const line = Number(el.closest('[data-vline]')?.dataset.vline || 0);
+      const k = el.dataset.vf;
+      const val = el.type === 'checkbox' ? el.checked : el.value;
+      setVoiceLine(host.dataset.vsid, line, k, val);
+    });
   });
 }
 
@@ -1890,6 +2503,19 @@ function onAction(e, el) {
   if (act === 'jsonspec') return showSpecModal();
   if (act === 'importscript') return showImportModal();
   if (act === 'shotdetail') return toggleShotDetail(sid);
+  // 配音
+  if (act === 'voicegen') return genVoice(sid, Number(el.dataset.line) || 0, el);
+  if (act === 'voicebank') return voiceBankModal(sid, Number(el.dataset.line) || 0);
+  if (act === 'voiceline_add') return addVoiceLine(sid);
+  if (act === 'voiceline_del') return delVoiceLine(sid, Number(el.dataset.line) || 0);
+  if (act === 'voicepick') {
+    setVoiceLine(sid, Number(el.dataset.line) || 0, 'voice', el.dataset.vid);
+    S.voice.at = 0;
+    closeModal();
+    toast('音色已切换');
+    return renderWork();
+  }
+  if (act === 'voiceboot') return startVoiceEngine(el);
   if (act === 'copydetail') return copyText(document.querySelector(`#stage .shot[data-sid="${sid}"] textarea[data-f="final_prompt"]`)?.value || '', '提示词已复制');
   if (act === 'resetfinal') return resetFinalPrompt(sid);
   if (act === 'doimport') return doImport();
@@ -1965,12 +2591,18 @@ function onAction(e, el) {
   if (act === 'gen') return showGenModal(sid);
   if (act === 'gendo') return doGen();
   if (act === 'gennew') return genShot(sid, { seed: Math.floor(Math.random() * 2e9) });
+  if (act === 'seedlast') {
+    const inp = $('#genSeed');
+    if (inp) { inp.value = el.dataset.seed || ''; inp.focus(); inp.select?.(); }
+    return;
+  }
   if (act === 'chain') return chainFromPrev(sid);
   if (act === 'up') return moveShot(sid, -1);
   if (act === 'down') return moveShot(sid, 1);
   if (act === 'dup') return dupShot(sid);
   if (act === 'del') return delShot(sid);
   if (act === 'buildfinal') return buildFinal();
+  if (act === 'finalregen') return regenTake(el.dataset.sid);
   if (act === 'finalview') return finalVersion('view', el.dataset.fid);
   if (act === 'finaluse') return finalVersion('use', el.dataset.fid);
   if (act === 'finaldel') return finalVersion('del', el.dataset.fid);
@@ -2242,9 +2874,11 @@ async function showGenModal(sid) {
           </select>
         </label>
         <label class="lbl">种子
-          <input class="input" id="genSeed" placeholder="留空 = 随机" value="${esc(GEN_PREF.seed ?? '')}">
+          <input class="input" id="genSeed" placeholder="留空 = 每次新随机" value="${esc(GEN_PREF.seed ?? '')}">
         </label>
       </div>
+      <div class="hint" style="margin-top:6px">留空就是新种子，同一镜连点两次会得到两条不同的画面。
+        ${shot.seed ? `要保住上次的构图，<a href="javascript:void 0" data-act="seedlast" data-seed="${shot.seed}" style="color:#f2b968">点这里填入上次的种子 ${shot.seed}</a>。` : ''}</div>
       <label class="gen-chk"><input type="checkbox" id="genOmni" ${omniOn ? 'checked' : ''}>
         用全能参考（角色图 / 场景图分别作为参考图送入 H3）</label>
       <div class="hint" id="genHint" style="margin-top:6px">正在读取本镜会用到哪些参考图…</div>
@@ -2321,7 +2955,9 @@ async function doGen() {
   const strength = Number($('#genStr')?.value) || 1;
   const quality = q ? q.value : 'native';
   const lora = l ? l.value : 'none';
-  saveGenPref({ quality, lora, steps, duration: dur, seed: seedRaw, omni, loraStrength: strength });
+  // 种子【不持久化】：存下来下次就自动填回去，用户点「重跑」会拿到一段
+  // 一模一样的视频（seed 相同 = 逐像素相同），看着就像没生效。
+  saveGenPref({ quality, lora, steps, duration: dur, seed: '', omni, loraStrength: strength });
   closeModal();
   const extra = { quality, lora, steps, duration: dur, use_omni_ref: omni };
   if (lora !== 'none') extra.lora_strength = strength;
@@ -2567,6 +3203,20 @@ async function buildFinal() {
     toast(r.superseded ? `开始合成（顺手顶掉了 ${r.superseded} 个重复排队的旧任务）` : '开始合成');
     S.stage = 'line'; S.drawer = true; renderWork();
   } catch (e) { toast(e.message, true); }
+}
+
+/* 在成片页直接给某一镜再排一条：不用切回修片页，多出来的版本立刻进下拉框。
+   新的一条由后端自动「采用」，下拉里仍可切回旧版。 */
+async function regenTake(sid) {
+  const s = (S.project.shots || []).find((x) => x.id === sid);
+  if (!s) return;
+  // 这里不调 anchorGuard()：成片页没有「当前角色」上下文，它会把用户误送到角色页；
+  // 锚点不够由服务端 require_strong_anchor 拦，报错文案里写清了去哪补。
+  try {
+    const r = await api(`/api/project/${S.project.id}/shot/${sid}/gen`, { method: 'POST', body: {} });
+    toast(`S${String((S.project.shots || []).indexOf(s) + 1).padStart(2, '0')} ${queueToast(r.job)}`);
+    refreshState().catch(() => {});
+  } catch (e) { toast('入队失败：' + e.message, true); }
 }
 
 async function finalVersion(act, fid) {
@@ -3744,10 +4394,16 @@ function bindCanvasUI() {
 }
 
 
+let _stateSeq = 0;
 async function refreshState() {
-  S.state = await api('/api/state');
+  // 轮询 2 秒一发，服务慢的时候响应会乱序回来：先发的旧数据后到，
+  // 就把刚改好的新数据盖回去了（改名后过两秒自己变回去）。只认最新一次请求。
+  const seq = ++_stateSeq;
+  const st = await api('/api/state');
+  if (seq !== _stateSeq) return S.state;
+  S.state = st;
   renderPills();
-  return S.state;
+  return st;
 }
 
 async function reloadProject() {
@@ -3774,7 +4430,13 @@ async function poll() {
   try {
     const st = await refreshState();
     if (!S.project) {
-      renderBoot();
+      // 启动页别每 2 秒整页重排：40 多张卡片的封面会闪、滚动会跳，
+      // 正在改分类名的输入框也会被重绘冲掉。内容签名变了才重画。
+      const sig = projSig();
+      if (sig !== S.projSig && !document.querySelector('.pgrp-in')) {
+        S.projSig = sig;
+        renderBoot();
+      }
     } else {
       const jobs = st.jobs || [];
       const sig = jobs.map((j) => j.id + j.status).join('|');
@@ -3791,7 +4453,7 @@ async function poll() {
       if (changed && jobs.some((j) => j.status === 'done')) await reloadProject();
     }
   } catch (e) { /* 服务重启时静默 */ }
-  setTimeout(poll, 2000);
+  setTimeout(poll, S.project ? 2000 : 5000);
 }
 
 /* ───────────────────────────── 启动 ───────────────────────────── */
@@ -3864,6 +4526,7 @@ function bindGlobal() {
     }
   });
   $('#newCanvas').addEventListener('click', () => createProject());
+  bindProjTools();
   $('#bootLibIcon')?.addEventListener('click', () => openLibrary());
   $('#bootAdmin')?.addEventListener('click', openAdmin);
   $('#workAdmin')?.addEventListener('click', openAdmin);

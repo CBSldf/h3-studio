@@ -49,7 +49,16 @@
     <span class="muted" id="recentHint"></span>
     <button class="btn sm ghost" id="bootLib" style="margin-left:auto">资产库</button>
   </div>
-  <div class="proj-list" id="projList"></div>
+  <div class="proj-tools">
+    <label class="pt-search">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.8" cy="10.8" r="6.4"/><path d="M15.6 15.6L20 20"/></svg>
+      <input id="projQ" placeholder="搜索画布：名字 / 一句话简介" spellcheck="false" autocomplete="off">
+      <button class="pt-clear" id="projQClear" hidden title="清空搜索">×</button>
+    </label>
+    <select class="pt-sel" id="projGroupSel" title="按分类筛选"></select>
+    <button class="pt-fold" id="projFoldAll" title="全部折叠 / 展开">全部折叠</button>
+  </div>
+  <div class="proj-list" id="projList"><div class="empty">正在读取画布…</div></div>
 
   <footer class="boot-foot">
     <span id="lanFoot">—</span>
@@ -250,6 +259,23 @@
   </div>
 </div>
 
-<script src="app.js?v=20261129a"></script>
+<!-- 画布归类浮层 -->
+<div class="gset-layer" id="gsetLayer" hidden>
+  <div class="gset" id="gsetBox" role="dialog" aria-label="设置画布分类">
+    <div class="gset-hd">把「<b id="gsetName">画布</b>」放到</div>
+    <div class="gset-list" id="gsetList"></div>
+    <div class="gset-off" id="gsetOff"></div>
+    <div class="gset-new">
+      <input id="gsetNew" placeholder="新分类名，回车即建" maxlength="24" spellcheck="false" autocomplete="off">
+      <button class="btn sm" id="gsetAdd">新建并移入</button>
+    </div>
+    <div class="gset-foot">
+      <span class="dim">分类只是贴在画布上的标签，可以随时改、随时删</span>
+      <button class="btn sm ghost" id="gsetClose">关闭</button>
+    </div>
+  </div>
+</div>
+
+<script src="app.js?v=20261202a"></script>
 </body>
 </html>

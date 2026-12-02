@@ -27,7 +27,7 @@ curl -s -H "X-API-Key: $KEY" $BASE/api/ext/ping
 | GET | `/api/ext/project/{pid}` | 画布详情（角色、分镜、成片地址、final） |
 | GET | `/api/ext/job/{jid}` | 单任务状态 + `pos/ahead/eta_sec` |
 | GET | `/api/ext/wait?ids=a,b&timeout=900` | 阻塞等一批任务（≤3600s） |
-| POST | `/api/ext/project` | 建空画布 `{name,aspect,style,logline}` |
+| POST | `/api/ext/project` | 建空画布 `{name,aspect,style,logline,group}` |
 | POST | `/api/ext/asset?pid=&name=` | 裸二进制上传，回 `rel` |
 | POST | `/api/ext/character` | `{pid,name,anchor,images[],state_name}` |
 | POST | `/api/ext/shot` | `{pid, shots:[…]}` 或单镜 |
@@ -37,6 +37,53 @@ curl -s -H "X-API-Key: $KEY" $BASE/api/ext/ping
 | POST | `/api/ext/delete` | `{pid}` |
 
 产物读取：`/media/{pid}/{rel}`（工程）、`/asset/{rel}`（公共库）、`/uasset/{rel}`（私有库），都认 `X-API-Key`，支持 Range。
+
+### 画布分类
+
+分类只是贴在每个 `project.json` 上的一个自由标签（`group`，≤24 字），没有独立的表，
+所以「新建 / 改名 / 合并 / 取消」都是围绕这个字段做的：
+
+| 方法 | 路径 | 作用 |
+|---|---|---|
+| PATCH | `/api/project/{pid}` | `{"group":"前传系列"}` 设置分类，空串 = 未分类 |
+| POST | `/api/projgroups` | `{"from":"旧名","to":"新名"}` 批量改名/合并；`to` 留空 = 全部移出分类 |
+
+`GET /api/state` 的 `projects[]` 和 `GET /api/ext/projects` 都会带 `group` 字段，
+前端按它分组显示、组内分页（每页 6 张）、可折叠。
+
+```bash
+# 把「前传系列」整组改名成「梁圣宇宙」
+curl -X POST "$BASE/api/projgroups" -H "X-API-Key: $KEY" -H 'Content-Type: application/json' \
+     -d '{"from":"前传系列","to":"梁圣宇宙"}'
+```
+
+## 配音（IndexTTS-2.5 克隆音色）
+
+细节见 `studio/VOICE.md`。要点：音色 = 一段真人参考音频；几句话就能克隆；情绪与音色
+解耦；`target` 给出「这句可用几秒」，服务端自动算 `duration_factor` 把它塞进镜头。
+
+| 方法 | 路径 | 作用 |
+|---|---|---|
+| GET | `/api/voice` | 音色库 + 引擎状态 + 情绪预设（引擎没起也能列） |
+| POST | `/api/voice/start` | 拉起配音服务并把模型读进显存（首次 1–2 分钟） |
+| POST | `/api/voice/tts` | `{pid, sid, line, text, voice, emo, emo_alpha, offset, target, fit}` |
+| POST | `/api/voice/register` | `{name, wav_b64 \| wav_path, gender, tag}` 注册新音色 |
+| POST | `/api/voice/voicerm` | `{pid, sid, line}` 删一句；不给 `line` 删整镜配音 |
+
+```bash
+# 克隆一把嗓子（3–10 秒 wav）
+B64=$(base64 -w0 my_voice.wav)
+curl -s -X POST $BASE/api/voice/register -H "X-API-Key: $KEY" \
+  -H 'Content-Type: application/json' -d "{\"name\":\"我的嗓子\",\"wav_b64\":\"$B64\"}"
+
+# 给某镜第 0 句配音，可用 3.2 秒
+curl -s -X POST $BASE/api/voice/tts -H "X-API-Key: $KEY" \
+  -H 'Content-Type: application/json' -d '{"pid":"pb08eaf","sid":"s92f1af","line":0,
+  "text":"克劳德，第一版做了什么？","voice":"dario06","emo":"平静","target":3.2}'
+```
+
+配音结果落在 `shot.voice.lines[]`，音频在工程目录 `voice/<sid>.wav`，
+读法：`/media/{pid}/voice/{sid}.wav`。
 
 ## 成片与队列（网页同一个服务，Cookie / X-API-Key 都认）
 

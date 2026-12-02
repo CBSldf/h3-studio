@@ -68,7 +68,7 @@ import comfy  # noqa: E402  （复用已有的配置/提交/下载能力）
 CFG = comfy.load_config()
 
 # ------------------------------------------------------------------ 存储位置
-# 素材统一放 E:\allvideos（config.json 的 studio.assets_dir，可用 STUDIO_ASSETS 覆盖）：
+# 素材默认放 studio/data（可用 STUDIO_ASSETS 指向外部目录）：
 #   projects/  项目工程（project.json + takes/frames/stills/uploads）
 #   library/   公共资产库，一级目录即分类
 #   cache/     缩略帧缓存
@@ -276,6 +276,144 @@ CACHE = ASSETS / "cache"
 WEB = HERE / "web"
 for _d in (DATA, PROJ_ROOT, LIBRARY, USERS_DIR, PENDING, CACHE, WEB):
     _d.mkdir(parents=True, exist_ok=True)
+
+# ------------------------------------------------------------------ 配音引擎
+# IndexTTS-2.5 是另一套独立环境（Python 3.11 + torch 2.8），所以当常驻服务跑：
+# studio/ttsd.py，默认 8301。工坊只发 JSON，模型在它自己的进程里加载一次。
+# 没装也没关系——前端会显示「配音引擎未安装」，其他功能照常用。
+TTS_CFG = CFG.get("tts") or {}
+TTS_PORT = int(os.environ.get("H3_TTS_PORT") or TTS_CFG.get("port") or 8301)
+TTS_PY = (os.environ.get("H3_TTS_PYTHON") or TTS_CFG.get("python") or "").strip()
+VOICES_DIR = Path(os.environ.get("H3_TTS_VOICES") or TTS_CFG.get("voices_dir")
+                  or (ASSETS / "voices"))
+VOICES_DIR.mkdir(parents=True, exist_ok=True)
+_TTS = {"proc": None, "err": ""}
+_TTS_LOCK = threading.Lock()
+TTS_CFG_LOCAL = {"base_url": f"http://127.0.0.1:{TTS_PORT}"}
+
+
+def tts_alive() -> bool:
+    try:
+        comfy.get(TTS_CFG_LOCAL, "/health", timeout=2)
+        return True
+    except Exception:
+        return False
+
+
+def tts_status() -> dict:
+    """引擎状态：没起来就报「未安装/未启动」，别让前端一直转圈。"""
+    st = {"port": TTS_PORT, "alive": False, "loaded": False, "installed": bool(TTS_PY),
+          "python": TTS_PY, "voices_dir": str(VOICES_DIR), "error": _TTS["err"]}
+    try:
+        r = comfy.get(TTS_CFG_LOCAL, "/health", timeout=2)
+        st.update({k: r.get(k) for k in ("loaded", "loading", "model_dir", "error", "load_seconds")})
+        st["alive"] = True
+        st["error"] = r.get("error") or ""
+    except Exception as e:
+        st["error"] = _TTS["err"] or "配音引擎没在跑"
+    return st
+
+
+def tts_ensure(wait: float = 3.0) -> bool:
+    """按需拉起 ttsd.py（只在第一次点「配音」时起，之后常驻）。"""
+    if tts_alive():
+        return True
+    if not TTS_PY or not Path(TTS_PY).exists():
+        _TTS["err"] = "没有配置配音引擎的解释器（config.json 的 tts.python）"
+        return False
+    with _TTS_LOCK:
+        if tts_alive():
+            return True
+        script = HERE / "ttsd.py"
+        if not script.exists():
+            _TTS["err"] = f"缺少 {script}"
+            return False
+        try:
+            _TTS["proc"] = subprocess.Popen(
+                [TTS_PY, str(script), "--port", str(TTS_PORT)],
+                cwd=str(HERE), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        except Exception as e:
+            _TTS["err"] = f"起不来：{e}"
+            return False
+        for _ in range(int(wait * 4)):
+            time.sleep(0.25)
+            if tts_alive():
+                _TTS["err"] = ""
+                return True
+    _TTS["err"] = "配音引擎启动超时（首次启动要初始化服务，稍等再点一次）"
+    return False
+
+
+def tts_post(path: str, body: dict, timeout: float = 300) -> dict:
+    if not tts_ensure():
+        raise RuntimeError(_TTS["err"] or "配音引擎不可用")
+    return comfy.post(TTS_CFG_LOCAL, path, body, timeout=timeout)
+
+
+def tts_voices() -> dict:
+    """音色库直读磁盘（引擎没起也能列，方便先挑音色再启动）。"""
+    idx = VOICES_DIR / "index.json"
+    data = jload(idx, {}) or {}
+    items = []
+    for v in data.get("voices") or []:
+        f = VOICES_DIR / (v.get("file") or "")
+        if f.exists():
+            items.append({**v, "url": f"/asset/voice/{v.get('file')}",
+                          "sec": v.get("sec") or 0})
+    emos = []
+    for v in data.get("emo_refs") or []:
+        f = VOICES_DIR / (v.get("file") or "")
+        if f.exists():
+            emos.append({**v, "url": f"/asset/voice/{v.get('file')}"})
+    return {"voices": items, "emo_refs": emos}
+
+
+# 情绪预设（跟 ttsd.py 的 EMO_PRESETS 保持一致；前端下拉直接用这个表）
+EMO_PRESETS = {
+    "平静": [0, 0, 0, 0, 0, 0, 0, 0.9],
+    "得意": [0.65, 0, 0, 0, 0, 0, 0.1, 0.25],
+    "讥讽": [0.15, 0.2, 0, 0, 0.45, 0, 0, 0.2],
+    "发狠": [0, 0.85, 0, 0, 0.1, 0, 0, 0.1],
+    "慌张": [0, 0, 0.3, 0.7, 0, 0, 0.35, 0],
+    "委屈": [0, 0, 0.75, 0, 0, 0.3, 0, 0],
+    "震惊": [0, 0, 0, 0.25, 0, 0, 0.8, 0.1],
+    "兴奋": [0.85, 0, 0, 0, 0, 0, 0.3, 0],
+    "温柔": [0.2, 0, 0, 0, 0, 0, 0, 0.7],
+    "疲惫": [0, 0, 0.2, 0, 0, 0.6, 0, 0.3],
+}
+
+
+def voice_lines(shot: dict, migrate: bool = True) -> list:
+    """一镜多句：对白里两个人来回说话时，每句是独立音频。
+
+    老数据是单句平铺在 shot.voice 上（text/voice/emo/file…），这里顺手迁移成
+    lines[0]，读的时候不区分新旧，写回去就统一成 lines 结构。
+    """
+    v = shot.get("voice")
+    if not isinstance(v, dict):
+        return []
+    lines = v.get("lines")
+    if isinstance(lines, list):
+        return [dict(x) for x in lines if isinstance(x, dict)]
+    if migrate and (v.get("text") or v.get("file")):
+        keep = {k: v.get(k) for k in ("text", "voice", "emo", "emo_alpha", "emo_audio",
+                                      "factor", "file", "dur", "fitted", "offset", "at")
+                if v.get(k) is not None}
+        return [keep]
+    return []
+
+
+def zh_speech_seconds(text: str) -> float:
+    """粗估一句话的时长：中文约 4.3 字/秒（含标点停顿）。
+
+    只用来给 duration_factor 一个初值，真实时长合成完再量。
+    """
+    s = re.sub(r"\s+", "", text or "")
+    if not s:
+        return 0.0
+    pause = 0.18 * len(re.findall(r"[，、；：]", s)) + 0.34 * len(re.findall(r"[。！？…]", s))
+    return len(s) / 4.3 + pause
 
 
 def safe_user_name(name: str) -> str:
@@ -559,27 +697,47 @@ def ff_concat(paths: list[Path], out: Path) -> dict:
             return {"dur": probe(out)["dur"], "reencoded": False}
         lst.unlink(missing_ok=True)
 
-    W, H = infos[0]["w"] or 768, infos[0]["h"] or 1344
-    all_audio = all(i["audio"] for i in infos)
+    # 目标画幅取「面积最大的那条」：只要有一镜是二采 1080p，成片就该是 1080p，
+    # 不能拿第一条（可能是 768 的原生片）当基准把好素材压掉。
+    W, H = max(((i["w"] or 768, i["h"] or 1344) for i in infos),
+               key=lambda wh: wh[0] * wh[1])
+    # 只要有一条带声音就保留音轨，缺声音的那几段用等长静音补上。
+    # 早期写法是 all()，一镜没声音整条片子就哑了，还一声不响。
+    any_audio = any(i["audio"] for i in infos)
     args: list[str] = []
     for p in paths:
         args += ["-i", p]
     f = []
-    for i in range(len(paths)):
+    pads = []
+    for i, inf in enumerate(infos):
         f.append(f"[{i}:v]scale={W}:{H}:force_original_aspect_ratio=decrease,"
-                 f"pad={W}:{H}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps={FPS},format=yuv420p[c{i}]")
-        if all_audio:
-            f.append(f"[{i}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[a{i}]")
-    f.append("".join(f"[c{i}]" for i in range(len(paths)))
-             + f"concat=n={len(paths)}:v=1:a={1 if all_audio else 0}"
-             + ("[v][a]" if all_audio else "[v]"))
+                 f"pad={W}:{H}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps={FPS},format=yuv420p[cv{i}]")
+        pads.append(f"[cv{i}]")
+        if any_audio:
+            if inf["audio"]:
+                f.append(f"[{i}:a]aresample=48000,"
+                         f"aformat=sample_fmts=fltp:channel_layouts=stereo[ca{i}]")
+            else:
+                sil = max(0.05, float(inf["dur"] or 0))
+                f.append(f"aevalsrc=0:d={sil:.3f}:s=48000,"
+                         f"aformat=sample_fmts=fltp:channel_layouts=stereo[ca{i}]")
+            pads.append(f"[ca{i}]")
+    # concat 的输入 pad 必须【逐段交错】[v0][a0][v1][a1]…，
+    # 先堆完所有视频再堆音频会被判成「video 接在 audio pad 上」直接失败：
+    #   Media type mismatch between ... output pad 0 (video) and ... input pad 1 (audio)
+    f.append("".join(pads)
+             + f"concat=n={len(paths)}:v=1:a={1 if any_audio else 0}"
+             + ("[v][a]" if any_audio else "[v]"))
     args += ["-filter_complex", ";".join(f), "-map", "[v]"]
-    if all_audio:
+    if any_audio:
         args += ["-map", "[a]", "-c:a", "aac", "-b:a", "192k"]
     args += ["-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p",
              "-r", str(FPS), "-movflags", "+faststart", out]
     ff(args)
-    return {"dur": probe(out)["dur"], "reencoded": True}
+    got = probe(out)
+    if got["dur"] < total * 0.9:
+        raise RuntimeError(f"拼接结果偏短：应该是 {total:.1f}s，实际 {got['dur']:.1f}s")
+    return {"dur": got["dur"], "reencoded": True, "w": W, "h": H}
 
 
 # ------------------------------------------------------- ComfyUI 事件监听器
@@ -755,6 +913,44 @@ def psave(p: dict) -> dict:
     return p
 
 
+_CI = {"at": 0.0, "ttl": 0.0, "data": {"alive": False}}
+
+
+def comfy_info_cached() -> dict:
+    """ComfyUI 状态带缓存。
+
+    原来 /api/state 每次都现探：server_alive 超时 3s + system_stats 4s + queue 4s，
+    ComfyUI 没开的时候最坏要等 11 秒，前端每 2 秒轮询一次就会堆积一堆慢请求，
+    先发的旧响应后到、把新数据盖回去——「改个分类名过两秒自己变回去」就是这么来的。
+    """
+    now = time.time()
+    if now - _CI["at"] < _CI["ttl"]:
+        return _CI["data"]
+    data = {"alive": False}
+    try:
+        # 一次探测定生死：本地 ComfyUI 要么秒回，要么就是没开。
+        # 分两步（server_alive 再 system_stats）离线时要白等两个超时。
+        st = comfy.get(CFG, "/system_stats", timeout=1.6)
+        dev = (st.get("devices") or [{}])[0]
+        q = comfy.get(CFG, "/queue", timeout=1.6)
+        data = {
+            "alive": True,
+            "device": dev.get("name", ""),
+            "vram_total": round((dev.get("vram_total") or 0) / 2 ** 30, 1),
+            "vram_free": round((dev.get("vram_free") or 0) / 2 ** 30, 1),
+            "vram_used": round(((dev.get("vram_total") or 0) - (dev.get("vram_free") or 0)) / 2 ** 30, 1),
+            "running": len(q.get("queue_running") or []),
+            "pending": len(q.get("queue_pending") or []),
+            "version": (st.get("system") or {}).get("comfyui_version", ""),
+            "ws": bool(MONITOR and MONITOR.connected),
+        }
+    except Exception:
+        pass
+    # 在线时 2.5 秒刷新一次足够看进度；离线时 15 秒才重试，别让每次轮询都白等一遍超时
+    _CI.update({"at": now, "data": data, "ttl": 2.5 if data["alive"] else 15.0})
+    return data
+
+
 def project_brief(p: dict) -> dict:
     shots = p.get("shots") or []
     takes = sum(len(s.get("takes") or []) for s in shots)
@@ -774,6 +970,7 @@ def project_brief(p: dict) -> dict:
     done = sum(1 for s in shots if s.get("active_take"))
     return {"id": p["id"], "name": p.get("name"), "logline": p.get("logline", ""),
             "style": p.get("style", ""), "aspect": p.get("aspect", "9:16"),
+            "group": p.get("group") or "",
             "shots": len(shots), "takes": takes, "done": done,
             "owner": p.get("owner") or AUTH_USER,
             "cover": cover, "created": p.get("created"), "updated": p.get("updated"),
@@ -781,11 +978,12 @@ def project_brief(p: dict) -> dict:
 
 
 def new_project(name: str, logline: str = "", style: str = "", aspect: str = "9:16",
-                owner: str = AUTH_USER) -> dict:
+                owner: str = AUTH_USER, group: str = "") -> dict:
     w, h = ASPECTS.get(aspect, ASPECTS["9:16"])
     p = {
         "id": uid("p"), "name": name or "未命名画布", "logline": logline, "style": style,
         "aspect": aspect, "width": w, "height": h, "owner": owner or AUTH_USER,
+        "group": (group or "").strip()[:24],
         "created": now_s(), "updated": now_s(),
         "characters": [], "backgrounds": [], "shots": [], "notes": "", "final": None,
     }
@@ -1131,7 +1329,7 @@ def _char_name_from(text: str) -> str:
 def _match_character(chars: list[dict], name: str) -> dict | None:
     """按名字在现有角色里找主人。
 
-    目的是让「大肥鱼_坐下」落到「大肥鱼」身上，而「克劳德_正面」不会被并进大肥鱼。
+    目的是让「主角_坐下」落到「主角」身上，而「克劳德_正面」不会被并进主角。
     三级放宽：全等 → 互相包含 → 公共字够长（过半）才认，宁可不认也不乱并。
     """
     n = (name or "").strip().lower()
@@ -1608,10 +1806,10 @@ def lora_dirs() -> list[Path]:
     env = os.environ.get("H3_LORA_DIR")
     if env:
         dirs.insert(0, Path(env))
-    for cand in ("D:/Comfy-Desktop/ComfyUI-Shared/models/loras",
-                 "C:/Comfy-Desktop/ComfyUI-Shared/models/loras",
-                 "D:/Comfy-Desktop/ComfyUI-Installs/ComfyUI/ComfyUI/models/loras"):
-        dirs.append(Path(cand))
+    root = CFG.get("models_root") or CFG.get("comfy_root")
+    if root:
+        dirs.append(Path(root) / "loras")
+        dirs.append(Path(root) / "models" / "loras")
     return dirs
 
 
@@ -2052,7 +2250,7 @@ def run_shot_job(job: dict, kind: str) -> None:
             )
         # 镜头自己点了 @角色：时，身份信息已经由 resolve_tokens 内联在画面描述里，
         # 这里不再追加「主要角色」锚点。旧逻辑无条件注入列表第一位（永远是主角），
-        # 于是拍克劳德的单人镜会被写成大肥鱼：开头几帧还是克劳德，后半段整个人被换掉。
+        # 于是拍克劳德的单人镜会被写成主角：开头几帧还是克劳德，后半段整个人被换掉。
         cast = shot_refs(shot)["characters"]
         # 空镜（分镜里写了「没有任何人物」）不要注入主角锚点：
         # 一注入，模型就老老实实画一个人进来，桌面空镜变成角色特写。
@@ -2081,13 +2279,12 @@ def run_shot_job(job: dict, kind: str) -> None:
         job_patch(job["id"], phase=f"抽取 {t1:.2f}s 帧作为起点")
         frame_path = ff_frame(src_file, t1, pdir(pid) / "frames" / f"{sid}_{uid('f', 4)}.png")
 
-    if kind == "repair_fresh":
-        seed = prm.get("seed")
-        if seed is None:
-            seed = random.randint(1, 2 ** 31 - 1)
-
+    # 种子的语义（跟 API.md 一致）：请求带了就用请求的，没带就新随机。
+    # 以前这里会退回 shot["seed"]，于是「重跑」不传种子时永远得到逐像素相同的同一段视频，
+    # 用户点了半天以为按钮坏了。只有「局部重绘」例外：那是在原片上补一段，
+    # 沿用原种子接缝才接得上。想保住构图就显式传上次的种子（前端弹窗有「填入上次种子」）。
     seed = prm.get("seed")
-    if seed is None:
+    if seed is None and kind in ("repair_window", "repair_tail"):
         seed = shot.get("seed")
     if seed is None:
         seed = random.randint(1, 2 ** 31 - 1)
@@ -2300,7 +2497,10 @@ def run_shot_job(job: dict, kind: str) -> None:
     for q in QUALITY_OPTIONS:
         if q["id"] == q_pick and q["upscale"]:
             up_target = int(q["upscale"])
-    if up_target and max(pinfo["w"], pinfo["h"]) < up_target * 1.15:
+    if up_target and min(pinfo["w"], pinfo["h"]) < up_target:
+        # 判据用「短边」：1080p 指的是短边 1080。以前用长边比，横屏 1344×768
+        # 的长边 1344 已经超过 1080×1.15，于是勾了「二采 1080p」也一声不响地跳过，
+        # 用户拿到的还是 768 高的原生片，白以为更清楚了。
         try:
             job_patch(job["id"], phase=f"二采 {up_target}p 重采样…", progress=99)
             take_file = resample_take(take_file, up_target)
@@ -2746,9 +2946,13 @@ def lib_url(rel: str, scope: str = "public") -> str:
 def lib_title(fname: str) -> str:
     """素材显示名：去掉落盘时加的 uid 前缀和扩展名。
     a2984c_光崽-站起.jpg → 光崽-站起。用户看到的不该是一串哈希。
+
+    uid 前缀不一定全是十六进制：`uid("u", 5)` 生成的是 u1ae4b 这种「字母+hex」，
+    旧正则只认纯 hex，于是 u1ae4b_梁文锋_近景 原样留着前缀，后面 state_label
+    也就推不出「近景」，状态名退化成「状态 2」。
     """
     stem = Path(fname or "").stem
-    stem = re.sub(r"^[0-9a-f]{5,8}_", "", stem, flags=re.I)
+    stem = re.sub(r"^[a-z]?[0-9a-f]{5,8}_", "", stem, flags=re.I)
     return (stem or Path(fname or "").name or "素材")[:40]
 
 
@@ -2906,152 +3110,8 @@ def pending_drop(qid: str) -> None:
         shutil.rmtree(d, ignore_errors=True)
 
 
-# ------------------------------------------------- 内置示例：蝶 · 战后黄昏
-# 素材来自 public library 的「蝶妹」分类。首次打开示例时把关键帧 / 分镜片段 /
-# 成片复制进项目，之后六步编辑器里看到的就是一条真实完成的首尾锚定工作流。
-DIE_PID = "pdie001"
-DIE_LIB = user_lib_dir("admin") / "蝶妹"
-DIE_SCENE = ("战后旷野草地，白色野花零星开放，远处低矮山丘笼罩薄雾，黄昏粉紫天空；"
-             "蝶：单侧麻花辫、黑色贝雷帽与护目镜、雕花银色骑士板甲、深绿色内衬、"
-             "米白色破旧长披风、全套金属护臂护腿，面部保持原作辨识度。")
-DIE_KEYS = [
-    "1.坐着场景/1.蝶坐.jpeg",
-    "1.坐着场景/2.蝶刚握花.png",
-    "1.坐着场景/3.蝶握花哭.png",
-    "2.走着场景/1.蝶刚准备站立.jpeg",
-    "2.走着场景/2.蝶用力但缓慢踉跄奔跑.png",
-    "3.怀念/1.蝶走到墓碑前.jpeg",
-    "3.怀念/2.蝶献花.jpeg",
-    "3.怀念/3.蝶瘫坐.jpeg",
-    "4.尾声/1.缩小场景.jpeg",
-    "4.尾声/2.再缩小场景.jpeg",
-    "4.尾声/3.再缩小场景.jpeg",
-    "4.尾声/4.最终.jpeg",
-]
-DIE_SHOTS = [
-    ("静坐垂头", "蝶背对空旷天空坐在草地中央，贝雷帽低垂，披风拖在身后，发光圣剑横放身侧。",
-     "单一连续动作：低头静坐 → 抬头，右手探进草丛。镜头：固定机位，焦点从草丛拉回侧脸。",
-     "旷野风声 + 盔甲轻响 + 一次深呼吸"),
-    ("摘花握花", "蝶的手指碰到白色野花，摘花收手，把花束抱到胸前，眼泪落下。",
-     "单一连续动作：指尖触花 → 收手抱花。镜头：固定，极缓推近 6%。",
-     "风声 + 花瓣摩擦 + 压抑抽泣"),
-    ("撑剑起身", "蝶收住泪，撑剑发力，上身直立抬成半跪。",
-     "单一连续动作：撑剑 → 抬成半跪。镜头：固定，随起身微抬。",
-     "金属剑触地 + 呼吸加重"),
-    ("起身迈步", "蝶拔剑横提，起步，前倾小跑。",
-     "单一连续动作：起身 → 前倾小跑。镜头：低机位侧向跟随。",
-     "脚步踩草 + 披风猎猎"),
-    ("踉跄前行", "蝶持续踉跄前冲，逐渐减速，剑尖点地停住。",
-     "单一连续动作：踉跄前冲 → 减速停住。镜头：横移跟拍后停住。",
-     "急促脚步 + 剑尖点地"),
-    ("扑至碑前", "蝶屈膝下跪，把白花放到碑脚，收手。",
-     "单一连续动作：走近 → 跪下献花。镜头：固定并下降到跪姿高度。",
-     "膝盖落地 + 布料摩擦"),
-    ("跪献白花", "蝶重心后落，背贴碑身滑坐，垂头。",
-     "单一连续动作：跪姿 → 背贴碑身滑坐。镜头：固定，随下落下沉。",
-     "布料拖地 + 低声哭泣"),
-    ("滑坐倚碑", "镜头后拉升高，蝶退到中景偏下，山谷层次展开。",
-     "单一连续动作：人物由近景退到中景。镜头：匀速后拉升高。",
-     "风声渐强"),
-    ("镜头拉远", "山谷层次展开，雾带缓慢漂移，蝶缩成中远景。",
-     "单一连续动作：雾带漂移。镜头：匀速后拉，地平线下移。",
-     "开阔风声"),
-    ("继续拉远", "天地逐渐铺满画面，蝶成为小点。",
-     "单一连续动作：草浪起伏。镜头：近乎静止，极缓升高。",
-     "风声铺满"),
-    ("极远收尾", "云层横移，光线变暗，草浪平息。",
-     "单一连续动作：云层横移、光变暗。镜头：基本静止，仅上抬。",
-     "风声收尾 + 余响"),
-]
-
-
-def _die_src(rel: str) -> Path:
-    p = DIE_LIB / rel
-    if p.is_file():
-        return p
-    name = Path(rel).name
-    hits = [f for f in DIE_LIB.rglob(name) if f.is_file()]
-    if not hits:
-        raise RuntimeError(f"资产库「蝶妹」缺少 {rel}")
-    return hits[0]
-
-
-def ensure_die_example() -> dict:
-    proj_dir = pdir(DIE_PID)
-    if (proj_dir / "project.json").is_file():
-        return pload(DIE_PID)
-    if not DIE_LIB.is_dir():
-        raise RuntimeError("资产库还没有「蝶妹」素材，请先放到 users/admin/library/蝶妹")
-    clips = sorted((DIE_LIB / "成片" / "镜头片段").glob("*.mp4"))
-    if len(clips) < len(DIE_SHOTS):
-        raise RuntimeError("资产库「蝶妹/成片/镜头片段」不足 11 段")
-    if proj_dir.exists():
-        shutil.rmtree(proj_dir)
-    for sub in ("takes", "frames", "stills", "uploads"):
-        (proj_dir / sub).mkdir(parents=True, exist_ok=True)
-
-    p = {
-        "id": DIE_PID, "name": "蝶 · 战后黄昏（示例）", "owner": AUTH_USER,
-        "logline": "首尾锚定示例：12 张关键帧串成 11 段过渡，上一段末帧 = 下一段首帧",
-        "style": "次世代写实 CG，虚幻引擎 5 渲染，电影级自然柔光，低饱和清冷黄昏",
-        "aspect": "21:9", "width": 1184, "height": 544,
-        "created": now_s(), "updated": now_s(),
-        "characters": [], "shots": [], "final": None,
-        "notes": ("首尾锚定做法：第 n 段首帧 = Kn，尾帧 = Kn+1，模型只生成两张图之间的过渡，"
-                  "因此上一段末帧必然等于下一段首帧。实测末帧落点 MAE≈3/255、灰度相关 0.9994，"
-                  "11 段拼接处肉眼无接缝。画质：一采 1184×544 → 潜空间 2x → 二采 2368×1088；"
-                  "帧数 17k+5；音频按段 RMS 归一到 -23dB。完整表格见资产库 "
-                  "蝶妹/成片/分镜与提示词总表.md。"),
-    }
-    still_src = _die_src("场景资产/人物资产/蝶正常形态三视图.jpeg")
-    still_dest = proj_dir / "stills" / ("bie_still" + still_src.suffix.lower())
-    shutil.copy2(still_src, still_dest)
-    p["characters"].append({
-        "id": uid("c", 5), "name": "蝶妹",
-        "anchor": ("三角洲行动干员「蝶」：单侧麻花辫、黑色贝雷帽与护目镜、雕花银色骑士板甲、"
-                   "深绿色内衬、米白色破旧长披风、金属护臂护腿；保留原作面部辨识度。"),
-        "still": f"stills/{still_dest.name}",
-    })
-
-    for i, (title, action, timeline, audio) in enumerate(DIE_SHOTS):
-        src_key = _die_src(DIE_KEYS[i])
-        key_name = f"k{i + 1:02d}{src_key.suffix.lower()}"
-        shutil.copy2(src_key, proj_dir / "frames" / key_name)
-        clip = clips[i]
-        take_name = f"t{i + 1:02d}{clip.suffix.lower()}"
-        shutil.copy2(clip, proj_dir / "takes" / take_name)
-        info = probe(proj_dir / "takes" / take_name)
-        take_id = uid("t", 6)
-        rec = {
-            "id": take_id, "file": f"takes/{take_name}", "created": now_s(),
-            "seed": 0, "prompt": "", "dur": info["dur"],
-            "w": info["w"], "h": info["h"], "kind": "example",
-            "note": f"首帧 {DIE_KEYS[i].split('/')[-1].rsplit('.', 1)[0]} → 尾帧 K{i + 2:02d}",
-            "prompt_id": "example", "elapsed": 0,
-            "first_frame": f"frames/{key_name}",
-        }
-        p["shots"].append({
-            "id": uid("s", 6), "title": title,
-            "scene": DIE_SCENE + action, "timeline": timeline, "audio": audio,
-            "prompt": "", "duration": round(info["dur"], 2),
-            "width": 1184, "height": 544, "seed": 0,
-            "first_frame": rec["first_frame"],
-            "takes": [rec], "active_take": take_id, "status": "ready",
-            "note": f"首尾锚定：K{i + 1:02d} → K{i + 2:02d}，只生成两张图之间的单一连续动作",
-        })
-
-    final_src = DIE_LIB / "成片" / "蝶_战后黄昏_连贯版_2368x1088.mp4"
-    if final_src.is_file():
-        shutil.copy2(final_src, proj_dir / "final.mp4")
-        finfo = probe(proj_dir / "final.mp4")
-        p["final"] = {
-            "file": "final.mp4", "dur": finfo["dur"], "created": now_s(),
-            "shots": [s["id"] for s in p["shots"]], "missing": [], "reencoded": False,
-        }
-    psave(p)
-    return p
-
-
+# 内置示例工程从开源版移除：示例原素材属于第三方作品，本仓库不再分发。
+# 需要的同学自己建一个项目，按 docs/usage.md 走一遍六步流水线即可。
 
 
 # ------------------------------------------------------------------ HTTP 层
@@ -3324,25 +3384,7 @@ class Handler(BaseHTTPRequestHandler):
                 p = jload(d / "project.json")
                 if p and (is_admin or can_access_project(p, me)):
                     projs.append(project_brief(p))
-        comfy_info = {"alive": False}
-        try:
-            if comfy.server_alive(CFG):
-                st = comfy.get(CFG, "/system_stats", timeout=4)
-                dev = (st.get("devices") or [{}])[0]
-                q = comfy.get(CFG, "/queue", timeout=4)
-                comfy_info = {
-                    "alive": True,
-                    "device": dev.get("name", ""),
-                    "vram_total": round((dev.get("vram_total") or 0) / 2 ** 30, 1),
-                    "vram_free": round((dev.get("vram_free") or 0) / 2 ** 30, 1),
-                    "vram_used": round(((dev.get("vram_total") or 0) - (dev.get("vram_free") or 0)) / 2 ** 30, 1),
-                    "running": len(q.get("queue_running") or []),
-                    "pending": len(q.get("queue_pending") or []),
-                    "version": (st.get("system") or {}).get("comfyui_version", ""),
-                    "ws": bool(MONITOR and MONITOR.connected),
-                }
-        except Exception:
-            pass
+        comfy_info = comfy_info_cached()
         with JLOCK:
             jobs = [job_view(JOBS[i]) for i in reversed(JORDER)
                     if i in JOBS and (is_admin or (JOBS[i].get("owner") or AUTH_USER) == me.get("user"))][:40]
@@ -3390,6 +3432,12 @@ class Handler(BaseHTTPRequestHandler):
                     return self.err("无权访问这个画布", 403)
                 rel = comfy.urllib.parse.unquote("/".join(parts[2:]))
                 return self.send_file(safe_child(pdir(pid), rel))
+            if parts[0] == "asset" and parts[1:2] == ["voice"] and len(parts) >= 3:
+                # 音色库里的参考音频（试听用），不挑库结构，直接指到 VOICES_DIR
+                if not self.cur_user():
+                    return self.err("未登录", 401)
+                rel = comfy.urllib.parse.unquote("/".join(parts[2:]))
+                return self.send_file(safe_child(VOICES_DIR, rel))
             if parts[0] == "asset" and len(parts) >= 2:
                 # 公共资产库里的原始文件（支持 Range，视频可直接拖动进度）
                 if not self.cur_user():
@@ -3520,7 +3568,8 @@ class Handler(BaseHTTPRequestHandler):
 
         if what == "project":
             pr = new_project(body.get("name") or "未命名画布", body.get("logline", ""),
-                             body.get("style", ""), body.get("aspect", "9:16"), owner=uname)
+                             body.get("style", ""), body.get("aspect", "9:16"), owner=uname,
+                             group=str(body.get("group") or ""))
             return self.json_out({"ok": True, "project": project_ext_view(pr)})
 
         if what == "delete":
@@ -3699,6 +3748,13 @@ class Handler(BaseHTTPRequestHandler):
             return self.err("未登录", 401)
         if parts[0] == "state":
             return self.json_out(self.api_state())
+        # 配音：音色库 + 引擎状态（引擎没起也能列音色，先挑再启动）
+        if parts[0] == "voice" and (len(parts) == 1 or parts[1] in ("list", "")):
+            return self.json_out({"ok": True, "engine": tts_status(),
+                                  "presets": EMO_PRESETS,
+                                  "order": ["高兴", "愤怒", "悲伤", "恐惧",
+                                            "反感", "低落", "惊讶", "自然"],
+                                  **tts_voices()})
         # 分镜详情预览：返回「真实送入模型的提示词」+ 本镜引用的图片（剧本页点分镜展开用）
         if parts[0] == "project" and len(parts) >= 5 and parts[2] == "shot" and parts[4] == "prompt-preview":
             pid, sid = parts[1], parts[3]
@@ -3960,6 +4016,151 @@ class Handler(BaseHTTPRequestHandler):
 
         cookie_hdr = f"sid={{}}; Path=/; Max-Age={7 * 86400}; HttpOnly; SameSite=Lax"
 
+        # ---- 配音（IndexTTS-2.5）：启引擎 / 合成到某镜 / 注册音色
+        if head == "voice":
+            me = self.cur_user()
+            if not me:
+                return self.err("未登录", 401)
+            sub = parts[2] if len(parts) > 2 else ""
+
+            if sub == "start" and method == "POST":
+                ok = tts_ensure()
+                if not ok:
+                    return self.err(_TTS["err"] or "配音引擎起不来")
+                try:  # 顺手把模型读进显存，省得第一句等两分钟
+                    comfy.post(TTS_CFG_LOCAL, "/load", {}, timeout=600)
+                except Exception as e:
+                    return self.err(f"模型加载失败：{e}")
+                return self.json_out({"ok": True, "engine": tts_status()})
+
+            if sub == "tts" and method == "POST":
+                pid = (body.get("pid") or "").strip()
+                sid = (body.get("sid") or "").strip()
+                p = pload(pid)
+                if not can_access_project(p, me):
+                    return self.err("无权访问这个画布", 403)
+                shot = find_shot(p, sid) if sid else None
+                if not shot:
+                    return self.err("找不到这一镜", 404)
+                text = (body.get("text") or "").strip()
+                if not text:
+                    return self.err("先写台词")
+                vid = (body.get("voice") or "").strip()
+                if not vid:
+                    return self.err("先选音色")
+                emo = (body.get("emo") or "平静").strip()
+                alpha = float(body.get("emo_alpha") or 0.8)
+                emo_audio = (body.get("emo_audio") or "").strip()
+                idx = int(body.get("line") or 0)
+                # 对齐目标：优先用前端传的 target（一镜多句时每句有自己的落点），
+                # 否则用整镜时长。fit=False 就按原速。
+                fit = bool(body.get("fit", True))
+                shot_dur = float(shot.get("duration") or 0) or 0.0
+                target = float(body.get("target") or shot_dur) or 0.0
+                est = zh_speech_seconds(text)
+                factor = float(body.get("factor") or 1.0)
+                if fit and target > 0 and est > 0:
+                    # 只压不拉：台词比时长长才加速，比时长短就让它自然说完，
+                    # 留白比拖音好听（早期版本会拉满 2.0，一句话拖成录音机卡带）。
+                    factor = max(0.60, min(1.10, target / est))
+                factor = max(0.5, min(2.0, factor))
+                out_dir = pdir(pid) / "voice"
+                out_dir.mkdir(parents=True, exist_ok=True)
+                outp = out_dir / (f"{sid}.wav" if idx == 0 else f"{sid}_{idx + 1}.wav")
+                r = {}
+                for attempt in range(2):           # 最多两遍：一遍估、一遍校
+                    r = tts_post("/tts", {
+                        "text": text, "voice": vid, "lang": "ZH", "emo": emo,
+                        "emo_alpha": alpha, "emo_audio": emo_audio,
+                        "duration_factor": factor, "out": str(outp),
+                    })
+                    got = float(r.get("dur") or 0)
+                    if not (fit and target > 0 and got > 0):
+                        break
+                    if got <= target + 0.05:       # 塞得进去就收手，不为了填满拉长
+                        break
+                    if attempt == 1:
+                        break
+                    factor = max(0.5, min(2.0, factor * (target / got)))
+                got = float(r.get("dur") or 0)
+                lines = voice_lines(shot)
+                while len(lines) <= idx:
+                    lines.append({})
+                lines[idx] = {
+                    "text": text, "voice": vid, "emo": emo, "emo_alpha": alpha,
+                    "emo_audio": emo_audio, "factor": round(factor, 3),
+                    "offset": float(body.get("offset") or lines[idx].get("offset") or 0.0),
+                    "file": f"voice/{outp.name}", "dur": round(got, 2),
+                    "fitted": bool(fit and target > 0),
+                    "gen_seconds": r.get("gen_seconds"), "at": now_s(),
+                }
+                shot["voice"] = {**{k: v for k, v in (shot.get("voice") or {}).items()
+                                    if k != "lines"}, "lines": lines}
+                p["updated"] = now_s()
+                psave(p)
+                return self.json_out({"ok": True, "line": lines[idx], "lines": lines,
+                                      "url": f"/media/{pid}/{lines[idx]['file']}",
+                                      "over": round(got - target, 2) if target else None,
+                                      "target": target})
+
+            if sub == "voicerm" and method == "POST":
+                pid = (body.get("pid") or "").strip()
+                sid = (body.get("sid") or "").strip()
+                p = pload(pid)
+                if not can_access_project(p, me):
+                    return self.err("无权访问这个画布", 403)
+                shot = find_shot(p, sid)
+                if not shot:
+                    return self.err("找不到这一镜", 404)
+                lines = voice_lines(shot, migrate=False)
+                idx = int(body.get("line") if body.get("line") is not None else -1)
+                if idx >= 0:
+                    if idx < len(lines):
+                        f = pdir(pid) / (lines[idx].get("file") or "")
+                        if f.is_file():
+                            f.unlink(missing_ok=True)
+                        lines.pop(idx)
+                else:
+                    for ln in lines:
+                        f = pdir(pid) / (ln.get("file") or "")
+                        if f.is_file():
+                            f.unlink(missing_ok=True)
+                    lines = []
+                if lines:
+                    shot["voice"] = {"lines": lines}
+                else:
+                    shot.pop("voice", None)
+                p["updated"] = now_s()
+                psave(p)
+                return self.json_out({"ok": True, "lines": lines})
+
+            if sub == "register" and method == "POST":
+                name = (body.get("name") or "").strip()
+                if not name:
+                    return self.err("先给音色起个名")
+                payload = {"name": name, "gender": body.get("gender") or "",
+                           "tag": body.get("tag") or "自定义", "desc": body.get("desc") or ""}
+                if body.get("wav_b64"):
+                    payload["wav_b64"] = body["wav_b64"]
+                elif body.get("wav_path"):
+                    # 允许直接用资产库里的文件当参考音频
+                    src = (body["wav_path"] or "").strip()
+                    cand = [Path(src), LIBRARY / src, user_lib_dir(me["user"]) / src]
+                    hit = next((c for c in cand if c.exists()), None)
+                    if not hit:
+                        return self.err("找不到这个音频文件")
+                    payload["wav_path"] = str(hit)
+                else:
+                    return self.err("没有参考音频")
+                r = tts_post("/register", payload, timeout=120)
+                return self.json_out({"ok": True, **r, **tts_voices()})
+
+            if sub in ("del", "unregister") and method == "POST":
+                return self.json_out({"ok": True, **tts_post("/unregister",
+                                                             {"id": body.get("id") or ""}, timeout=60),
+                                      **tts_voices()})
+            return self.err("not found", 404)
+
         # ---- 注册 / 登录 / 登出 / 改密
         if head == "register" and method == "POST":
             name = (body.get("user") or "").strip()
@@ -4141,25 +4342,6 @@ class Handler(BaseHTTPRequestHandler):
                     left -= len(chunk)
             rel = str(dest.relative_to(pdir(pid))).replace("\\", "/")
             return self.json_out({"ok": True, "file": rel, "url": f"/media/{pid}/{rel}"})
-
-        # ---- 内置示例
-        if head == "example":
-            action = parts[2] if len(parts) > 2 else ""
-            if action == "die" and method == "POST":
-                try:
-                    p = ensure_die_example()
-                    if (p.get("owner") or AUTH_USER) != me["user"]:
-                        # 示例被人开过了：给当前用户复制一份，避免多人共用一个工程
-                        nid = uid("p")
-                        shutil.copytree(pdir(p["id"]), pdir(nid))
-                        cp = jload(pdir(nid) / "project.json")
-                        cp["id"] = nid
-                        cp["owner"] = me["user"]
-                        jsave(pdir(nid) / "project.json", cp)
-                        p = cp
-                    return self.json_out({"ok": True, "project": p})
-                except Exception as e:
-                    return self.err(str(e), 500)
 
         # ---- 公共资产库：分类 = library 下的一级目录
         if head == "library":
@@ -4442,7 +4624,7 @@ class Handler(BaseHTTPRequestHandler):
             if method == "POST" and len(parts) == 2:
                 p = new_project(body.get("name") or "未命名画布", body.get("logline", ""),
                                 body.get("style", ""), body.get("aspect", "9:16"),
-                                owner=me["user"])
+                                owner=me["user"], group=str(body.get("group") or ""))
                 return self.json_out({"ok": True, "project": p})
             if len(parts) >= 3:
                 pid = parts[2]
@@ -4487,6 +4669,25 @@ class Handler(BaseHTTPRequestHandler):
                          est=float(j.get("est") or 300), user=me["user"])
             return self.json_out({"ok": True, "job": job_view(nj),
                                   "superseded": nj.get("superseded") or 0})
+        if head == "projgroups" and method == "POST":
+            # 分类改名 / 合并 / 取消：把 from 组下所有画布改成 to（to 空 = 未分类）。
+            # 分类只是画布上的一个自由标签，没有独立的表，所以改名就是批量改标签。
+            src = str(body.get("from") or "").strip()
+            dst = str(body.get("to") or "").strip()[:24]
+            if not src:
+                return self.err("缺少要改的旧分类名", 400)
+            n = 0
+            for d in PROJ_ROOT.iterdir():
+                if not d.is_dir():
+                    continue
+                pr = jload(d / "project.json")
+                if not pr or not can_access_project(pr, me):
+                    continue
+                if (pr.get("group") or "") == src:
+                    pr["group"] = dst
+                    psave(pr)
+                    n += 1
+            return self.json_out({"ok": True, "changed": n, "to": dst})
         if head == "queue":
             what = parts[2] if len(parts) > 2 else ""
             role = me.get("role") or "user"
@@ -4535,9 +4736,14 @@ class Handler(BaseHTTPRequestHandler):
         uname = (me or {}).get("user") or ""
 
         if sub == "" and method == "PATCH":
-            for k in ("name", "logline", "style", "aspect", "notes", "active_character", "backgrounds"):
+            for k in ("name", "logline", "style", "aspect", "notes", "active_character",
+                      "backgrounds", "group"):
                 if k in body:
-                    p[k] = body[k]
+                    # 分类名是用户自由写的标签，统一去空白、限长，避免前端传进来一堆空格
+                    if k == "group":
+                        p[k] = str(body[k] or "").strip()[:24]
+                    else:
+                        p[k] = body[k]
             if "aspect" in body:
                 w, h = ASPECTS.get(body["aspect"], (768, 1344))
                 p["width"], p["height"] = w, h
@@ -4657,7 +4863,12 @@ class Handler(BaseHTTPRequestHandler):
                     if k in body:
                         ch[k] = body[k]
                 if body.get("still"):
-                    st = ensure_char_state(ch, body["still"], body.get("state_name"))
+                    # 坑：前端「上传状态图」只发 still，不带 state_name，于是状态一律被命名成
+                    # 「状态 2」「状态 3」，而分镜里写的是 @角色：X|姿态：近景|，永远匹配不上——
+                    # 用户传的姿态图等于白传，出片永远用定妆图。
+                    # 兜底：没给名字就从文件名推（达哥_近景.png → 近景）。
+                    sn = body.get("state_name") or state_label(Path(body["still"]), ch.get("name") or "")
+                    st = ensure_char_state(ch, body["still"], sn)
                     ch["still"] = st["file"]
                     ch["state"] = st["id"]
                 if body.get("state"):
