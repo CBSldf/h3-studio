@@ -742,16 +742,59 @@ function bindProjTools() {
   });
 }
 
+/* 正在删的画布：连点两下别发两次请求，否则第二次必然撞上「已经删掉了」 */
+const _delBusy = new Set();
+
 async function delProj(pid) {
   const p = projAll().find((x) => x.id === pid);
-  if (!p) return;
+  if (!p) {
+    // 卡片其实已经在别处删掉了（另一个标签页删过 / 上一次请求成功了只是响应丢了）。
+    // 静默 return 会让人以为点击失灵；这里顺手把这张残留卡从界面上抹掉。
+    toast('这张画布已经不在了，正在刷新列表');
+    renderProjTools();
+    renderProjList();
+    S.projSig = projSig();
+    refreshState().catch(() => {});
+    return;
+  }
+  if (_delBusy.has(pid)) return;
   if (!confirm(`永久删除画布「${p.name}」？\n工程目录、take、成片都会被删掉，无法恢复。`)) return;
+  _delBusy.add(pid);
+  // 乐观更新：先把卡片从列表里拿掉，再发请求。
+  // 原来要等 /api/state 回来才重绘：轮询的响应一抢、或者 ComfyUI 离线让 state 慢几秒，
+  // 卡片就一直挂在原地，用户以为没删掉、再点一次就变成「删除失败 / Failed to fetch」。
+  const backup = projAll().slice();
+  const drop = () => {
+    if (!S.state) return;
+    S.state.projects = projAll().filter((x) => x.id !== pid);
+    renderProjTools();
+    renderProjList();
+    S.projSig = projSig();
+  };
+  drop();
   try {
     await api('/api/project/' + pid, { method: 'DELETE' });
-    await refreshState();
-    renderBoot();
+    _delGone.set(pid, Date.now());      // 挡住迟到的旧列表，别让卡片诈尸
     toast('画布已删除');
-  } catch (e) { toast('删除失败：' + e.message, true); }
+    refreshState().catch(() => {});
+  } catch (e) {
+    const msg = String(e.message || '');
+    // 「项目不存在」= 上一次其实删成功了，只是响应在路上丢了（服务重启、连接被重置）。
+    // 这种要当成功处理，不然用户会对着一个幽灵画布反复点。
+    if (/项目不存在|画布不存在|^HTTP 404/.test(msg)) {
+      _delGone.set(pid, Date.now());
+      toast('这张画布已经不在了，列表已刷新');
+      refreshState().catch(() => {});
+    } else {
+      if (S.state) S.state.projects = backup;   // 失败就放回去，界面不能撒谎
+      renderProjTools();
+      renderProjList();
+      S.projSig = projSig();
+      toast('删除失败：' + msg, true);
+    }
+  } finally {
+    _delBusy.delete(pid);
+  }
 }
 
 /* ── 归类浮层：单张 / 批量共用 ── */
@@ -1072,6 +1115,9 @@ async function deleteProject() {
   if (!confirm(`永久删除画布「${p.name}」？\n工程目录、take、成片都会被删掉，无法恢复。`)) return;
   try {
     await api('/api/project/' + p.id, { method: 'DELETE' });
+    // 从本地列表也摘掉，回首页时不会还挂着一张已经删掉的卡
+    if (S.state) S.state.projects = projAll().filter((x) => x.id !== p.id);
+    S.projSig = projSig();
     S.project = null; S.selShot = null; S.drawer = false;
     closeLibrary(); closeAssetModal();
     $('#work').classList.add('hidden'); $('#boot').classList.remove('hidden');
@@ -4689,12 +4735,26 @@ function bindCanvasUI() {
 
 
 let _stateSeq = 0;
+
+// 刚删掉的画布（pid → 时间戳）。删除请求和轮询请求是并发的：
+// GET /api/state 可能在 rmtree 还没跑完时就把「这张画布还在」的旧列表带回来，
+// 卡片于是刚消失又冒出来（用户会以为没删掉，再点一次就报错）。这里挡 30 秒。
+const _delGone = new Map();
+function _pruneGone() {
+  const now = Date.now();
+  for (const [k, t] of _delGone) if (now - t > 30000) _delGone.delete(k);
+}
+
 async function refreshState() {
   // 轮询 2 秒一发，服务慢的时候响应会乱序回来：先发的旧数据后到，
   // 就把刚改好的新数据盖回去了（改名后过两秒自己变回去）。只认最新一次请求。
   const seq = ++_stateSeq;
   const st = await api('/api/state');
   if (seq !== _stateSeq) return S.state;
+  if (_delBusy.size || _delGone.size) {
+    _pruneGone();
+    st.projects = (st.projects || []).filter((p) => !_delBusy.has(p.id) && !_delGone.has(p.id));
+  }
   S.state = st;
   renderPills();
   return st;

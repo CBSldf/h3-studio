@@ -1999,6 +1999,33 @@ GEN_KINDS = {"take", "keyframe", "still", "repair_window", "repair_tail", "repai
 DEDUP_KINDS = GEN_KINDS | {"final"}
 
 
+def cancel_project_jobs(pid: str) -> int:
+    """删画布前先把它名下的任务停掉。
+
+    不这么做的话，worker 手里那条还在跑，出片后会往已经删掉的目录写 take，
+    报一串 ENOENT；更糟的是重试逻辑可能把「目录没了」当成渲染失败反复重排。
+    排队中的直接摘掉并退配额，正在跑的打个 cancel 标记让渲染循环自己收尾。
+    """
+    n = 0
+    with JLOCK:
+        for j in JOBS.values():
+            if (j.get("project") or "") != pid:
+                continue
+            if j.get("status") not in ("queued", "running"):
+                continue
+            j["cancel"] = True
+            n += 1
+            if j.get("status") == "queued":
+                j["status"] = "canceled"
+                j["phase"] = "画布已删除"
+                j["ended"] = now_s()
+                refund_quota(j.get("owner") or "", 1)
+        if n:
+            _QSTAT["v"] = None
+    return n
+
+
+
 def job_slot(kind: str, pid: str, params: dict) -> tuple:
     """同一个槽位 = 同一件事。只有槽位相同的排队任务才会被顶替。"""
     if kind == "final":
@@ -2205,8 +2232,8 @@ class RelayYield(Exception):
     """本镜要等上一镜出片：任务让回队尾，别把它当失败。"""
 
 
-RELAY_WAIT_MAX = 2700.0     # 一条任务最多为接力让位/等待 45 分钟（够跑 6~8 条镜头）
-RELAY_MAX_YIELD = 20        # 让位次数上限，防止配置错时无限来回
+RELAY_WAIT_MAX = 2700.0     # 一条任务最多为接力等 45 分钟（够跑 6~8 条镜头）
+RELAY_MAX_YIELD = 200       # 纯兜底：正常靠上面的时间上限收尾，这个只防极端死循环
 
 
 def prev_shot_of(p: dict, sid: str) -> dict | None:
@@ -2298,17 +2325,37 @@ def relay_prepare(p: dict, pid: str, shot: dict, job: dict) -> None:
 
     live = live_video_job(pid, prev.get("id"))
     if not live:
+        # 上一镜可能刚跑完（而且失败了），也可能压根没排过。把最近一次的结果带出来：
+        # 只说「没有成片」用户根本不知道该修什么。
+        why = ""
+        with JLOCK:
+            cand = [j for j in JOBS.values()
+                    if (j.get("project") or "") == pid
+                    and (j.get("params") or {}).get("shot") == prev.get("id")
+                    and j.get("status") in ("error", "canceled")]
+        if cand:
+            last = max(cand, key=lambda j: j.get("created") or "")
+            if last.get("status") == "error" and last.get("error"):
+                why = f"（它上一次生成失败：{str(last['error']).splitlines()[0][:120]}）"
+            elif last.get("status") == "canceled":
+                why = "（它上一次生成被取消了）"
         raise RuntimeError(
-            f"「{prev_name}」还没有成片，也没有在排队：先给上一镜点一次生成，"
+            f"「{prev_name}」还没有成片，也没有在排队{why}：先给上一镜点一次生成，"
             "或者本镜改用关键帧 / 上传首帧。")
 
+    # 按「等了多久」兜底，不按让位次数：一条镜头要跑两三分钟，
+    # 用次数兜底会在上一镜刚开跑时就报「等太久」。
     tries = int(job.get("relay_tries") or 0) + 1
     job["relay_tries"] = tries
-    if tries > RELAY_MAX_YIELD:
+    since = float(job.get("relay_since") or time.time())
+    job["relay_since"] = since
+    waited = time.time() - since
+    if waited > RELAY_WAIT_MAX or tries > RELAY_MAX_YIELD:
         raise RuntimeError(
-            f"等「{prev_name}」出片等了 {RELAY_MAX_YIELD} 轮还没等到："
+            f"等「{prev_name}」出片等了 {int(waited // 60)} 分钟还没等到："
             "先确认上一镜能正常生成，再回来点本镜。")
-    raise RelayYield(f"等「{prev_name}」出片，先让出任务位（第 {tries} 次）")
+    raise RelayYield(
+        f"等「{prev_name}」出片，先让出任务位（第 {tries} 次，已等 {int(waited)} 秒）")
 
 
 def relay_gen_note(p: dict, pid: str, shot: dict, user: str = "") -> str:
@@ -2980,14 +3027,22 @@ def worker_loop() -> None:
             job_patch(jid, status="done", elapsed=round(time.time() - t0, 1))
             job_patch(jid, phase=j.get("phase") if j.get("phase") == "完成" else "完成")
         except RelayYield as e:
-            # 末帧接力时上一镜还排在后面：把自己挪到队尾，等它先跑完再回来接帧。
+            # 末帧接力时上一镜还没出片：把自己挪到队尾，等它先跑完再回来接帧。
             # 不能算失败——任务一条都没丢，只是换个次序。
             with JLOCK:
                 if jid in JORDER:
                     JORDER.remove(jid)
                     JORDER.append(jid)
             job_patch(jid, status="queued", progress=0, started=None, phase=str(e))
-            JQ.put(jid)
+            # 关键：不能立刻塞回队里。队列空的时候 worker 下一轮马上又取到自己，
+            # 几毫秒就把让位次数烧完，用户看到的是「等了 20 轮还没等到」——
+            # 其实上一镜才刚开始跑。隔几秒再回队，让上一镜真正有机会跑起来；
+            # 总等待上限由 relay_prepare 按时间兜底（RELAY_WAIT_MAX）。
+            tries = int(j.get("relay_tries") or 1)
+            delay = min(4.0 + tries * 2.0, 20.0)
+            t = threading.Timer(delay, JQ.put, args=(jid,))
+            t.daemon = True
+            t.start()
             continue
         except Exception as e:
             msg = str(e) or e.__class__.__name__
@@ -4793,8 +4848,26 @@ class Handler(BaseHTTPRequestHandler):
                 if not can_access_project(proj, me):
                     return self.err("无权访问这个画布", 403)
                 if method == "DELETE" and not sub:
-                    shutil.rmtree(pdir(pid), ignore_errors=True)
-                    return self.json_out({"ok": True, "deleted": proj["id"]})
+                    d = pdir(pid)
+                    cancel_project_jobs(pid)
+                    # 先删 project.json：列表靠它认画布，删掉之后这张画布立刻消失。
+                    # 剩下的目录（成片、帧）慢慢删，删不干净也不会让画布「诈尸」。
+                    try:
+                        (d / "project.json").unlink()
+                    except FileNotFoundError:
+                        return self.json_out({"ok": True, "deleted": pid, "gone": True})
+                    except OSError as e:
+                        return self.err(f"删不掉这个画布：{e}。多半是目录被别的程序占着，关掉再试。", 409)
+                    shutil.rmtree(d, ignore_errors=True)
+                    # ignore_errors 会把「文件被占用」也吞掉，目录可能剩一半。
+                    # 画布已经不在列表里了，但占的空间还在，得让用户知道。
+                    left = 0
+                    if d.exists():
+                        left = sum(1 for f in d.rglob("*") if f.is_file())
+                        return self.json_out({"ok": True, "deleted": pid, "left_files": left,
+                                              "warn": f"画布已删除，但目录里还有 {left} 个文件被占用没删掉"
+                                                      "（通常是正在播放的成片或预览图）。关掉播放器再删一次即可。"})
+                    return self.json_out({"ok": True, "deleted": pid})
                 return self.project_mutate(method, pid, parts[4:], sub, body)
         if head == "job" and len(parts) >= 4 and parts[3] == "cancel":
             j = JOBS.get(parts[2])
@@ -5302,6 +5375,37 @@ def port_serving(port: int) -> bool:
         return False
 
 
+_LOCK_FH = None
+
+
+def acquire_instance_lock() -> bool:
+    """同一端口只允许一个工坊进程（进程活多久就锁多久）。
+
+    `port_serving()` 挡不住「两个实例同一秒启动」：它们互相探测时对方还没 bind，
+    于是两个都通过检查、都绑上同一个端口。Windows 的 SO_REUSEADDR 允许重复绑定，
+    之后新连接被随机分给两边 —— 表现就是「一会儿正常、一会儿 401 / Failed to fetch」，
+    而且两边的内存任务队列互不可见，删除和任务状态全乱。
+    这里用独占文件锁，同一秒启动也只有一个能拿到。
+    """
+    global _LOCK_FH
+    try:
+        fh = open(DATA / f".instance-{PORT}.lock", "a+")
+    except OSError:
+        return True                       # 连锁文件都建不了就别拦着启动了
+    try:
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        fh.close()
+        return False
+    _LOCK_FH = fh                         # 全局持有，进程退出才释放
+    return True
+
+
 def main(argv: list[str]) -> int:
     global PORT
     for i, a in enumerate(argv):
@@ -5310,6 +5414,14 @@ def main(argv: list[str]) -> int:
         if a == "--help":
             print(__doc__)
             return 0
+
+    if not acquire_instance_lock():
+        print("─" * 58)
+        print(f"  端口 {PORT} 上已经有一个工坊在跑了（同一份数据只该有一个）。")
+        print(f"  直接用浏览器打开 http://127.0.0.1:{PORT}")
+        print(f"  想再起一个： python studio/server.py --port 8400")
+        print("─" * 58)
+        return 2
 
     if port_serving(PORT):
         print("─" * 58)
